@@ -1,6 +1,7 @@
 use crate::{
     config::{Profile, Protocol, Transport},
-    easytier_cli::{command, Cli, EasyTierClient, Whitelist},
+    easytier_cli::{command, Cli, EasyTierClient, Rule, Whitelist},
+    forwarder::SMOLTCP_ANCHOR,
     secret::Secret,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -90,6 +91,8 @@ struct Config<'a> {
     listeners: &'a [String],
     tcp_whitelist: Vec<String>,
     udp_whitelist: Vec<String>,
+    #[serde(skip_serializing_if = "<[Rule]>::is_empty")]
+    port_forward: &'a [Rule],
     peer: Vec<Endpoint<'a>>,
     network_identity: Identity<'a>,
     flags: Flags,
@@ -127,6 +130,7 @@ fn render(p: &Profile, secret: &Secret, relay: bool) -> Result<Zeroizing<String>
         listeners: if relay { &listeners } else { &p.listeners },
         tcp_whitelist: ports(Protocol::Tcp),
         udp_whitelist: ports(Protocol::Udp),
+        port_forward: if relay { &[] } else { &[SMOLTCP_ANCHOR] },
         peer: if relay {
             vec![]
         } else {
@@ -143,7 +147,7 @@ fn render(p: &Profile, secret: &Secret, relay: bool) -> Result<Zeroizing<String>
         flags: Flags {
             no_tun: relay || !directlink_platform::kernel_tun(),
             use_smoltcp: true,
-            bind_device: true,
+            bind_device: relay || p.acceleration.bind_device,
             need_p2p: true,
             latency_first: true,
             enable_kcp_proxy: relay || p.transport == Transport::Kcp,
@@ -230,10 +234,19 @@ impl Sidecar {
         } else {
             None
         };
+        Self::spawn(home, bins, p, &render(p, secret, false)?, metadata)
+    }
+    fn spawn(
+        home: &Path,
+        bins: &Binaries,
+        p: &Profile,
+        encoded: &str,
+        metadata: Option<TcpListener>,
+    ) -> Result<Self> {
         let config = home.join("easytier.toml");
         let rpc_port = control_listener(p)?.local_addr()?.port();
         let cli = Cli::new(bins.cli.clone(), rpc_port, p.node_id);
-        atomic_write(&config, render(p, secret, false)?.as_bytes())?;
+        atomic_write(&config, encoded.as_bytes())?;
         let mut cmd = command(&bins.core);
         cmd.current_dir(home)
             .arg("-c")
@@ -275,9 +288,39 @@ impl Drop for Sidecar {
     }
 }
 #[cfg(test)]
+mod forward_lifecycle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Network, DEFAULT_SUBNET};
+    #[test]
+    fn old_profiles_use_native_binding_default_and_an_explicit_choice_wins() {
+        let mut p = Profile::new(
+            Network {
+                network_name: "test".into(),
+                subnet_cidr: DEFAULT_SUBNET.parse().unwrap(),
+                relay_urls: vec!["tcp://100.64.0.7:11010".into()],
+            },
+            None,
+            vec![],
+        )
+        .unwrap();
+        p.acceleration = toml::from_str("proxy_guard = true").unwrap();
+        assert_eq!(p.acceleration.bind_device, !cfg!(windows));
+        let secret = Secret::generate();
+        for bind in [true, false] {
+            p.acceleration.bind_device = bind;
+            let restored: Profile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+            let t: toml::Value =
+                toml::from_str(&render(&restored, &secret, false).unwrap()).unwrap();
+            assert_eq!(t["flags"]["bind_device"].as_bool(), Some(bind));
+            assert_eq!(t["peer"][0]["uri"].as_str(), Some("tcp://100.64.0.7:11010"));
+        }
+        let relay: toml::Value = toml::from_str(&render(&p, &secret, true).unwrap()).unwrap();
+        assert!(relay.get("port_forward").is_none());
+        assert_eq!(relay["flags"]["bind_device"].as_bool(), Some(true));
+    }
     #[test]
     fn config_uses_node_address_with_both_protocols_closed() {
         let p = Profile::new(

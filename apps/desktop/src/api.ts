@@ -37,6 +37,7 @@ export interface Forward {
 }
 export interface Acceleration {
   proxy_guard: boolean
+  bind_device: boolean
   direct_cidrs: string[]
   lan: boolean
   upnp: boolean

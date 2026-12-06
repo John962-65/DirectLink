@@ -12,6 +12,12 @@ TCP 与 UDP 分别维护白名单。EasyTier 2.6.4 对空列表会跳过对应�
 
 两个节点均启用 `no_tun`、`use_smoltcp`、`need_p2p`、`latency_first` 和 `enable_kcp_proxy`。RPC 和主控侧转发端口仅监听 IPv4 回环。每次测试生成独立网络名、密钥和实例 ID，密钥写入私有临时目录，Sidecar 通过 `-c` 读取配置。Unix 核对配置文件模式为 `0600`。Windows 测试入口在写文件前为临时目录设置当前用户的访问权限。
 
+## EasyTier 2.6.4 动态转发归零
+
+客户端 Sidecar 启动时保留一条 TCP 规则，源和目标都写为 `127.0.0.1:0`。源端由操作系统分配空闲回环端口，目标端口 0 无可连接服务。守护在就绪时从 RPC 核对规则。用户、桌面会话和校内元信息转发均可独立释放，占位规则随 Sidecar 退出回收。CLI 和 GUI 的活动转发数只统计用户规则。
+
+上游 2.6.4 在清空转发后释放 smoltcp 网络对象，随后只有虚拟地址变化才会重新创建。CI 使用两个真实 Sidecar、独立身份、仅回环的载体与回显服务，关闭 KCP，连续执行两轮分配、回显、清空和旧端口回收。第二轮使用新的本机端口，同一 Sidecar 持续运行。[上游转发实现](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/gateway/socks5.rs)
+
 ## 实测数据
 
 使用官方发布包的 `easytier-core` 和 `easytier-cli`，两者报告的版本均为 `2.6.4-8428a89d`。一次测试启动两个独立实例，双方在 CLI 中都必须看到对方处于 `p2p`。每个方向都有四个真实的回环服务，涵盖 TCP 和 UDP 各自可开放的端口与始终关闭的对照端口。

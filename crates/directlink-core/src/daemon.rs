@@ -2,8 +2,8 @@
 use crate::{
     config::{try_owner, Acceleration, Profile, Protocol, Service, Transport},
     desktop_session, devices,
-    easytier_cli::{EasyTierClient, Peer},
-    forwarder::{resolve, ForwardPool, UncertainRules},
+    easytier_cli::{EasyTierClient, ForwardControl, Peer},
+    forwarder::{resolve, ForwardPool, UncertainRules, SMOLTCP_ANCHOR},
     secret::{NativeStore, Secret, SecretStore},
     sidecar::{apply_ports, control_listener, Binaries, Sidecar},
 };
@@ -339,7 +339,7 @@ impl Supervisor<'_> {
         self.next = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(Duration::from_secs(30));
     }
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, stop: &AtomicBool) -> Result<()> {
         if Instant::now() < self.next {
             return Ok(());
         }
@@ -349,6 +349,10 @@ impl Supervisor<'_> {
             return Ok(());
         }
         if self.sidecar.is_none() {
+            crate::maintenance::prepare_system_routes(&self.profile, stop)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.sidecar = Some(Sidecar::start(
                 self.home,
                 &self.bins,
@@ -370,6 +374,10 @@ impl Supervisor<'_> {
                 }
                 Err(e) => return Err(e.context("sidecar readiness timeout")),
             }
+            ensure!(
+                s.cli.forwards()?.contains(&SMOLTCP_ANCHOR),
+                "missing smoltcp anchor"
+            );
             apply_ports(&s.cli, &self.profile)?;
             self.maintenance = Some(crate::maintenance::Maintenance::start(
                 s.cli.clone(),
@@ -625,7 +633,7 @@ fn run(home: &Path, bins: Binaries, stop: &AtomicBool, _owner: fs::File) -> Resu
     };
     let result = (|| {
         while !stop.load(Ordering::Relaxed) {
-            if let Err(e) = state.tick() {
+            if let Err(e) = state.tick(stop) {
                 eprintln!("DirectLink: {e:#}");
                 state.restart();
             }

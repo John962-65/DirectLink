@@ -130,6 +130,7 @@ impl Network {
 #[serde(default, deny_unknown_fields)]
 pub struct Acceleration {
     pub proxy_guard: bool,
+    pub bind_device: bool,
     pub direct_cidrs: Vec<IpNet>,
     pub pba: bool,
     pub auto_port_range: bool,
@@ -141,6 +142,7 @@ impl Default for Acceleration {
     fn default() -> Self {
         Self {
             proxy_guard: true,
+            bind_device: !cfg!(windows),
             direct_cidrs: vec![],
             pba: false,
             auto_port_range: false,

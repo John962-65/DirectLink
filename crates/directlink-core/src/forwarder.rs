@@ -10,6 +10,15 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket},
 };
 
+// In 2.6.4 the last removal drops the smoltcp stack. A subsequent add with the
+// same VIP cannot recreate it. Bind port 0 lets the OS allocate a loopback socket;
+// destination port 0 can never designate a listening TCP service.
+pub(crate) const SMOLTCP_ANCHOR: Rule = Rule {
+    protocol: Protocol::Tcp,
+    bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    destination: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+};
+
 /// An unconfirmed rollback requires retiring the sidecar that owns the sockets.
 #[derive(Debug)]
 pub struct UncertainRules;

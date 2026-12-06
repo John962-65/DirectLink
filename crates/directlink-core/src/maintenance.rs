@@ -115,39 +115,57 @@ impl Drop for Maintenance {
         }
     }
 }
+fn configured_exclusions(p: &Profile, stop: &AtomicBool) -> BTreeSet<IpNet> {
+    let mut wanted: BTreeSet<_> = p.acceleration.direct_cidrs.iter().copied().collect();
+    wanted.insert(IpNet::V4(p.network.subnet_cidr));
+    for relay in &p.network.relay_urls {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(url) = Url::parse(relay) else { continue };
+        if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+            for ip in network::resolve(host.trim_matches(['[', ']']), port) {
+                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                    wanted.insert(ip.into());
+                }
+            }
+        }
+    }
+    wanted
+}
+
+// System-routed connectors may dial as soon as the child starts. Install relay
+// exclusions before that first dial as well as during periodic reconciliation.
+pub(crate) fn prepare_system_routes(p: &Profile, stop: &AtomicBool) -> anyhow::Result<()> {
+    if !p.acceleration.bind_device && p.acceleration.proxy_guard && !p.network.relay_urls.is_empty()
+    {
+        let wanted = configured_exclusions(p, stop);
+        if !stop.load(Ordering::Acquire) {
+            let status = proxy_guard::review(&wanted.into_iter().collect::<Vec<_>>());
+            anyhow::ensure!(
+                status.state != "unverified",
+                "代理控制器未确认中继排除项，等待重试"
+            );
+        }
+    }
+    Ok(())
+}
 fn guard(cli: &Cli, p: &Profile, stop: &AtomicBool, shared: &Shared) {
     let mut last = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let net = Network::read(p.network.subnet_cidr);
         if last.as_ref() != Some(&net) || Instant::now() >= due {
-            let mut wanted: BTreeSet<IpNet> = p.acceleration.direct_cidrs.iter().copied().collect();
-            wanted.insert(IpNet::V4(p.network.subnet_cidr));
-            let mut add = |ip| {
-                if network::public_v4(ip) {
-                    wanted.insert(IpNet::V4(ip.into()));
-                }
-            };
-            for relay in &p.network.relay_urls {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(url) = Url::parse(relay) {
-                    if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
-                    {
-                        for ip in network::resolve_v4(host, port) {
-                            add(ip);
-                        }
-                    }
-                }
-            }
+            let mut wanted = configured_exclusions(p, stop);
             if let Ok(routes) = cli.device_routes() {
                 for route in routes
                     .iter()
                     .filter(|r| r.identity().is_some_and(|(id, _)| id != p.node_id))
                 {
                     for ip in route.carrier_ips() {
-                        add(ip);
+                        if network::public_v4(ip) {
+                            wanted.insert(IpNet::V4(ip.into()));
+                        }
                     }
                 }
             }
@@ -215,5 +233,45 @@ fn pba(cli: &Cli, p: &Profile, stop: &AtomicBool, shared: &Shared) {
             next_node = Instant::now() + Duration::from_secs(30);
         }
         thread::park_timeout(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn configured_routes_cover_public_vpn_and_dual_stack_relays() {
+        let mut p = Profile::new(
+            crate::config::Network {
+                network_name: "test".into(),
+                subnet_cidr: "10.144.0.0/16".parse().unwrap(),
+                relay_urls: [
+                    "ws://198.51.100.8:8443",
+                    "tcp://100.64.1.2:11010",
+                    "udp://[2001:db8::7]:11010",
+                    "tcp://127.0.0.1:42",
+                ]
+                .map(String::from)
+                .into(),
+            },
+            None,
+            vec![],
+        )
+        .unwrap();
+        p.acceleration.direct_cidrs = vec![
+            "192.168.8.0/24".parse().unwrap(),
+            "100.64.1.2/32".parse().unwrap(),
+        ];
+        let expected = [
+            "198.51.100.8/32",
+            "100.64.1.2/32",
+            "2001:db8::7/128",
+            "10.144.0.0/16",
+            "192.168.8.0/24",
+        ]
+        .into_iter()
+        .map(|cidr| cidr.parse().unwrap())
+        .collect::<BTreeSet<IpNet>>();
+        assert_eq!(configured_exclusions(&p, &AtomicBool::new(false)), expected);
     }
 }

@@ -17,9 +17,9 @@ export default function AccelerationPanel({ options, status, linux, disabled, ru
 }) {
   const [draft, setDraft] = useState(options)
   const [cidrs, setCidrs] = useState(options.direct_cidrs.join('\n'))
-  const toggle = (id: 'proxy_guard' | 'lan' | 'upnp' | 'pba' | 'auto_port_range', text: string) => (
+  const toggle = (id: 'proxy_guard' | 'bind_device' | 'lan' | 'upnp' | 'pba' | 'auto_port_range', text: string) => (
     <label className="setting-line" key={id}>
-      {text}
+      <span>{text}</span>
       <input type="checkbox" role="switch" checked={draft[id]} disabled={disabled}
         onChange={e => setDraft({ ...draft, [id]: e.target.checked })} />
     </label>
@@ -44,6 +44,8 @@ export default function AccelerationPanel({ options, status, linux, disabled, ru
           <summary>控制器当前排除列表（{proxy.exclusions.length}）</summary>
           <ul>{proxy.exclusions.map(v => <li key={v}><code>{v}</code></li>)}</ul>
         </details>}
+        {toggle('bind_device', '绑定出站网卡')}
+        <p>关闭后由系统路由选择出口，适用于 Tailscale 和副网卡上的中继。</p>
         <label>自定义直连 CIDR（每行一个）
           <textarea value={cidrs} disabled={disabled} onChange={e => setCidrs(e.target.value)} placeholder="192.0.2.0/24" />
         </label>

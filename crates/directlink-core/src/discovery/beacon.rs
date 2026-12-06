@@ -35,6 +35,7 @@ pub(super) enum Content {
 }
 #[derive(Clone)]
 pub(crate) struct GroupKey(Zeroizing<[u8; 32]>);
+const CLOCK_SKEW_SECS: u64 = 180;
 fn clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -65,6 +66,9 @@ impl GroupKey {
         data
     }
     pub(super) fn verify(&self, data: &[u8], me: Uuid) -> Option<Message> {
+        self.verify_at(data, me, clock())
+    }
+    fn verify_at(&self, data: &[u8], me: Uuid, now: u64) -> Option<Message> {
         if !(33..=768).contains(&data.len()) {
             return None;
         }
@@ -73,12 +77,33 @@ impl GroupKey {
         mac.update(bytes);
         mac.verify_slice(tag).ok()?;
         let msg: Message = serde_json::from_slice(bytes).ok()?;
-        (msg.from != me && !msg.from.is_nil() && msg.time.abs_diff(clock()) <= 20).then_some(msg)
+        (msg.from != me && !msg.from.is_nil() && msg.time.abs_diff(now) <= CLOCK_SKEW_SECS)
+            .then_some(msg)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepts_signed_lan_beacons_with_bounded_clock_skew_in_either_direction() {
+        let key = GroupKey(Zeroizing::new(rand::random()));
+        let me = Uuid::new_v4();
+        let bytes = key.sign(
+            Uuid::new_v4(),
+            Content::Lan {
+                ip: Ipv4Addr::new(192, 168, 2, 10),
+                ports: Ports::default(),
+            },
+        );
+        let sent = serde_json::from_slice::<Message>(&bytes[32..])
+            .unwrap()
+            .time;
+        for (delta, accepted) in [(23, true), (60, true), (180, true), (181, false)] {
+            for now in [sent - delta, sent + delta] {
+                assert_eq!(key.verify_at(&bytes, me, now).is_some(), accepted);
+            }
+        }
+    }
     #[test]
     fn rejects_tampering_reflection_and_other_groups() {
         let key = GroupKey(Zeroizing::new(rand::random()));

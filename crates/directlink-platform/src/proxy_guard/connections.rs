@@ -17,7 +17,7 @@ pub enum ControllerState {
 
 pub struct Connections {
     pub state: ControllerState,
-    pub matched: Option<usize>,
+    pub matched: Option<OutboundCounts>,
     // Used locally to compare the real relay route against Mihomo's active TUN.
     pub(crate) tun_device: Option<String>,
 }
@@ -41,6 +41,18 @@ fn read_connections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Connec
 #[derive(Deserialize)]
 struct Connection {
     metadata: Metadata,
+    chains: Option<Vec<String>>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OutboundCounts {
+    pub direct: usize,
+    pub proxied: usize,
+    pub unknown: usize,
+}
+impl OutboundCounts {
+    pub fn total(self) -> usize {
+        self.direct + self.proxied + self.unknown
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -52,7 +64,7 @@ struct Metadata {
     process: String,
     process_path: String,
 }
-fn matched(json: &[u8], ips: &[IpAddr], hosts: &[&str]) -> Option<usize> {
+fn matched(json: &[u8], ips: &[IpAddr], hosts: &[&str]) -> Option<OutboundCounts> {
     let rows: Snapshot = serde_json::from_slice(json).ok()?;
     let matches_ip = |s: &str| {
         s.parse::<IpAddr>()
@@ -60,26 +72,38 @@ fn matched(json: &[u8], ips: &[IpAddr], hosts: &[&str]) -> Option<usize> {
             .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
             .is_some_and(|ip| ips.contains(&ip))
     };
-    Some(
-        rows.connections
-            .iter()
-            .filter(|c| {
-                let m = &c.metadata;
-                [m.process.as_str(), &m.process_path].iter().any(|p| {
-                    let name = p.rsplit(['/', '\\']).next().unwrap_or("");
-                    name.eq_ignore_ascii_case("easytier-core")
-                        || name.eq_ignore_ascii_case("easytier-core.exe")
-                }) || matches_ip(&m.destination_ip)
-                    || matches_ip(&m.remote_destination)
-                    || matches_ip(&m.host)
-                    || (!m.host.is_empty()
-                        && hosts.iter().any(|h| {
-                            h.trim_end_matches('.')
-                                .eq_ignore_ascii_case(m.host.trim_end_matches('.'))
-                        }))
-            })
-            .count(),
-    )
+    let mut counts = OutboundCounts::default();
+    for c in rows.connections.iter().filter(|c| {
+        let m = &c.metadata;
+        [m.process.as_str(), &m.process_path].iter().any(|p| {
+            let name = p.rsplit(['/', '\\']).next().unwrap_or("");
+            name.eq_ignore_ascii_case("easytier-core")
+                || name.eq_ignore_ascii_case("easytier-core.exe")
+        }) || matches_ip(&m.destination_ip)
+            || matches_ip(&m.remote_destination)
+            || matches_ip(&m.host)
+            || (!m.host.is_empty()
+                && hosts.iter().any(|h| {
+                    h.trim_end_matches('.')
+                        .eq_ignore_ascii_case(m.host.trim_end_matches('.'))
+                }))
+    }) {
+        // Mihomo's Chain.Last() returns chains[0], the actual outbound.
+        // Subsequent entries can be selector/group names.
+        let outbound = c
+            .chains
+            .as_deref()
+            .and_then(|v| v.first())
+            .map(|s| s.trim());
+        match outbound {
+            Some(s) if s.eq_ignore_ascii_case("DIRECT") => counts.direct += 1,
+            None | Some("" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE") => {
+                counts.unknown += 1
+            }
+            Some(_) => counts.proxied += 1,
+        }
+    }
+    Some(counts)
 }
 pub fn inspect(ips: &[IpAddr], hosts: &[&str]) -> Connections {
     let mut result = Connections {
@@ -143,11 +167,14 @@ mod tests {
     #[test]
     fn count_only_matching_endpoints_and_exact_executables() {
         let input = serde_json::json!({"connections":[
-            {"metadata":{"destinationIP":"2001:db8::1","processPath":"/Users/test/private"}},
-            {"metadata":{"remoteDestination":"[2001:db8::1]:443"}},
+            {"metadata":{"destinationIP":"2001:db8::1","processPath":"/Users/test/private"}, "chains":["node","DIRECT"]},
+            {"metadata":{"remoteDestination":"[2001:db8::1]:443"}, "chains":["DIRECT","private-group"]},
             {"metadata":{"host":"RELAY.EXAMPLE.COM."}},
-            {"metadata":{"processPath":r"C:\Users\mock\easytier-core.EXE"}},
-            {"metadata":{"process":"easytier-core-backup","host":"other.example.com"}}
+            {"metadata":{"processPath":r"C:\Users\mock\easytier-core.EXE","network":"udp"}, "chains":["DIRECT"]},
+            {"metadata":{"process":"easytier-core"}, "chains":[]},
+            {"metadata":{"process":"easytier-core"}, "chains":null},
+            {"metadata":{"process":"easytier-core"}, "chains":["REJECT"]},
+            {"metadata":{"process":"easytier-core-backup","host":"other.example.com"}, "chains":["node"]}
         ]});
         let bytes = serde_json::to_vec(&input).unwrap();
         assert_eq!(
@@ -156,9 +183,16 @@ mod tests {
                 &["2001:db8::1".parse().unwrap()],
                 &["relay.example.com"]
             ),
-            Some(4)
+            Some(OutboundCounts {
+                direct: 2,
+                proxied: 1,
+                unknown: 4
+            })
         );
-        assert_eq!(matched(br#"{"connections":null}"#, &[], &[]), Some(0));
+        assert_eq!(
+            matched(br#"{"connections":null}"#, &[], &[]),
+            Some(OutboundCounts::default())
+        );
         assert_eq!(matched(b"{}", &[], &[]), None);
     }
 }

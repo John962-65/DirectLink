@@ -24,14 +24,20 @@ jobs:
       - uses: ./.github/actions/setup
       - run: pnpm --dir apps/desktop typecheck
       - run: pnpm --dir apps/desktop build
+      - if: runner.os == 'Linux'
+        run: pnpm --dir apps/desktop test:ui
       - run: cargo fmt --all -- --check
+      - run: cargo check --locked --workspace --all-targets
       - run: cargo test --locked --workspace
+      - name: Two forwarding rounds with native EasyTier 2.6.4
+        run: |
+          node scripts/fetch-easytier.mjs
+          cargo test --locked -p directlink-core sidecar::forward_lifecycle::two_rounds_after_all_user_forwards_are_removed -- --exact --ignored
       - run: cargo clippy --locked --workspace -- -D warnings
       - if: runner.os == 'Linux'
         name: Isolated Linux integration
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap iproute2 iputils-ping
           cargo build --locked -p directlinkd
-          node scripts/fetch-easytier.mjs
           bash scripts/test-install-linux.sh
           python3 scripts/verify-diagnostics-linux.py target/debug/directlinkd

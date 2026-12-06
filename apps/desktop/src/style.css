@@ -328,7 +328,7 @@ button.secondary:hover,
   max-width: 145px;
 }
 .search input,
-.form input,
+.form input:not([role='switch']),
 .form textarea,
 .form select,
 .invite textarea,
@@ -442,13 +442,16 @@ button.secondary:hover,
 }
 input[role='switch'] {
   appearance: none;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
   position: relative;
   width: 35px;
   height: 21px;
   border-radius: 20px;
   background: #b6c6bc;
   cursor: pointer;
-  flex-shrink: 0;
+  flex: 0 0 35px;
 }
 input[role='switch']:before {
   content: '';
@@ -464,7 +467,7 @@ input[role='switch']:checked {
   background: #277c5d;
 }
 input[role='switch']:checked:before {
-  left: 17px;
+  transform: translateX(14px);
 }
 .actions .danger {
   background: #9c383c;
@@ -483,7 +486,7 @@ input[role='switch']:checked:before {
   gap: 14px;
   margin-top: 15px;
 }
-.form > label {
+.form > label:not(.setting-line) {
   display: grid;
   gap: 6px;
   font-size: 13px;
@@ -493,7 +496,7 @@ input[role='switch']:checked:before {
 .inline-form button {
   justify-self: start;
 }
-.form input,
+.form input:not([role='switch']),
 .form textarea,
 .form select,
 .invite textarea {

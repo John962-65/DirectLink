@@ -34,6 +34,7 @@ export interface Diagnosis {
     local: { gateway_found: boolean; gateway_ping: Timing | null; wifi: Wifi | null
       low_band: boolean; high_jitter: boolean; low_tx_rate: boolean }
     proxy: { controller: keyof typeof controllerNames; matching_connections: number | null
+      outbounds: { direct: number; proxied: number; unknown: number } | null
       routes: { relay: number; egress: (keyof typeof egressNames)[] }[] }
     relays: { relay: number; method: 'tcp_connect' | 'icmp'; dns_resolved: boolean; timing: Timing | null }[]
     tunnel: { node: number; link: keyof typeof peerLinks; nat: string; latency_ms: number | null; loss_percent: number | null }[] | null

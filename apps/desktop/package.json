@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test:ui": "node --test scripts/settings-diagnostics.test.mjs",
     "build": "vite build",
     "tauri": "tauri",
     "prepare:sidecars": "node scripts/stage-sidecars.mjs"
@@ -23,6 +24,7 @@
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5",
     "@tailwindcss/vite": "^4",
+    "playwright-core": "1.65.2",
     "tailwindcss": "^4",
     "typescript": "~5.9.0",
     "vite": "^7"

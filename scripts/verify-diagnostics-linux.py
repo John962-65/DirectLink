@@ -61,7 +61,9 @@ def run():
             if self.path == "/configs":
                 data = {"tun": {"enable": True, "device": "testa"}}
             elif self.path == "/connections":
-                data = {"connections": [{"metadata": {"destinationIP": "192.0.2.2"}},
+                data = {"connections": [{"metadata": {"destinationIP": "192.0.2.2"}, "chains": [token, "private-group"]},
+                                        {"metadata": {"network": "udp", "process": "easytier-core"}, "chains": ["DIRECT", "private-group"]},
+                                        {"metadata": {"host": "relay.example.com"}, "chains": []},
                                         {"metadata": {"host": "other.example.com", "processPath": "/Users/fixture-person/" + token}}]}
             else:
                 self.send_error(404)
@@ -99,7 +101,9 @@ def run():
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             try:
-                if len(json.loads(call([*a, "status", "--json"], env=env)).get("peers", [])) >= 2:
+                status = json.loads(call([*a, "status", "--json"], env=env))
+                if len(status.get("peers", [])) >= 2:
+                    assert status["forwards"] == [], "internal forward in user-visible status"
                     break
             except (subprocess.CalledProcessError, ValueError):
                 pass
@@ -116,12 +120,14 @@ def run():
             if ext == "json":
                 r = json.loads(text)
                 assert r["local"]["gateway_ping"]["received"] == 10
-                assert r["proxy"]["matching_connections"] == 1
+                assert r["proxy"]["matching_connections"] == 3
+                assert r["proxy"]["outbounds"] == {"proxied": 1, "direct": 1, "unknown": 1}
                 assert r["proxy"]["routes"][0]["egress"] == ["mihomo_tun"]
                 assert r["relays"][0]["timing"]["received"] == 3
                 assert any(n["link"] == "p2p" and n["latency_ms"] is not None for n in r["tunnel"])
             else:
                 assert text.count("\n## ") == 4 and "p2p" in text
+                assert "DIRECT 直出 · 1 / 代理节点 · 1 / 出口未确认 · 1" in text
         assert sorted(requests) == sorted(["/connections", "/configs"] * 2)
         print("PASS: gateway 10/10, TCP relay 3/3, read-only proxy match, live P2P, both redacted formats")
 

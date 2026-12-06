@@ -18,6 +18,10 @@ DirectLink connects your Windows, macOS and Linux devices on a private network. 
 
 默认传输模式为 EasyTier Zero-TUN / smoltcp。Linux 支持可选的内核 TUN 和 systemd 服务。部署中继、传输决策和权限说明见项目文档。 / The default transport uses EasyTier Zero-TUN and smoltcp. Linux also supports an optional kernel TUN and systemd service. [Transport ADR](docs/ADR-001-transport-mode.md) · [Relay deployment](docs/SELF_HOST_RELAY.md) · [Linux and acceleration](docs/M3-NETWORK.md)
 
+Windows 默认由系统路由选择中继出口，可使用 Tailscale 和副网卡上的种子。需要显式绑定时，在「设置 → 代理协同与直连」启用「绑定出站网卡」。代理协同会为已配置的中继维护 Mihomo TUN 排除项。
+
+Windows follows the system route to each relay by default, including seeds reached through Tailscale or another adapter. Use **绑定出站网卡** in acceleration settings to enable interface binding. Proxy coordination maintains Mihomo TUN exclusions for configured relays.
+
 ## 无头使用 / Headless CLI
 
 将发布的 `directlinkd` 与对应操作系统和架构的 EasyTier 2.6.4 `easytier-core`、`easytier-cli` 放在同一目录，或用全局参数 `--sidecar-dir` 指定组件目录。Windows 可执行文件带 `.exe` 后缀。Unix 下载的守护程序需要执行权限。源码构建时可运行 `node scripts/fetch-easytier.mjs` 准备并校验组件。

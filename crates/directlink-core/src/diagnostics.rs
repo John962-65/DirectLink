@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use directlink_platform::{
     network,
-    proxy_guard::{self, ControllerState},
+    proxy_guard::{self, ControllerState, OutboundCounts},
     wifi::{self, Band, Gateway, Wifi},
 };
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,7 @@ struct Route {
 struct Proxy {
     controller: ControllerState,
     matching_connections: Option<usize>,
+    outbounds: Option<OutboundCounts>,
     routes: Vec<Route>,
 }
 fn classify_interface(
@@ -267,7 +268,8 @@ fn proxy(targets: &[Target], gateway: Option<&Gateway>) -> Proxy {
     });
     Proxy {
         controller: connections.state,
-        matching_connections: connections.matched,
+        matching_connections: connections.matched.map(OutboundCounts::total),
+        outbounds: connections.matched,
         routes,
     }
 }
@@ -502,6 +504,14 @@ fn markdown(r: &Report) -> String {
         num(r.proxy.matching_connections)
     )
     .unwrap();
+    if let Some(c) = r.proxy.outbounds {
+        writeln!(
+            s,
+            "DIRECT 直出 · {} / 代理节点 · {} / 出口未确认 · {}\n",
+            c.direct, c.proxied, c.unknown
+        )
+        .unwrap();
+    }
     for route in &r.proxy.routes {
         writeln!(
             s,
@@ -668,6 +678,10 @@ mod tests {
             proxy: Proxy {
                 controller: ControllerState::Checked,
                 matching_connections: Some(1),
+                outbounds: Some(OutboundCounts {
+                    direct: 1,
+                    ..Default::default()
+                }),
                 routes: vec![Route {
                     relay: 1,
                     egress: vec![route],

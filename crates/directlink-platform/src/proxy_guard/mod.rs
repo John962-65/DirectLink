@@ -2,7 +2,7 @@
 mod connections;
 mod transport;
 use anyhow::{ensure, Context, Result};
-pub use connections::{inspect, Connections, ControllerState};
+pub use connections::{inspect, Connections, ControllerState, OutboundCounts};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

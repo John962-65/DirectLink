@@ -60,10 +60,13 @@ pub struct Whitelist {
     pub udp_ports: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Rule {
+    #[serde(rename = "proto")]
     pub protocol: Protocol,
+    #[serde(rename = "bind_addr")]
     pub bind: SocketAddrV4,
+    #[serde(rename = "dst_addr")]
     pub destination: SocketAddrV4,
 }
 #[derive(Deserialize)]

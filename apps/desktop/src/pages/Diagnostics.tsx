@@ -71,11 +71,13 @@ export default function Diagnostics({ view, busy, run }: PageProps) {
         <section className="panel pad">
           <h2>代理与路由出口</h2>
           <p>{controllerNames[proxy.controller]}</p>
-          {proxy.matching_connections !== null && <p className={proxy.matching_connections ? 'diagnostic-problem' : ''}>
-            当前快照命中 EasyTier 或中继的连接数 · {proxy.matching_connections}
-          </p>}
+          {proxy.outbounds && <>
+            <p className={proxy.outbounds.proxied > 0 ? 'diagnostic-problem' : ''}>经代理节点 · {proxy.outbounds.proxied}</p>
+            <p>经 Mihomo 后 DIRECT 直出 · {proxy.outbounds.direct}</p>
+            {proxy.outbounds.unknown > 0 && <p>出口未确认 · {proxy.outbounds.unknown}</p>}
+          </>}
           {proxy.routes.length === 0 && <p>无可检查的中继路由。</p>}
-          {proxy.routes.map(r => <p key={r.relay} className={r.egress.some(v => v === 'mihomo_tun' || v === 'tunnel_interface') ? 'diagnostic-warn' : ''}>
+          {proxy.routes.map(r => <p key={r.relay}>
             中继 {r.relay} · {r.egress.map(e => egressNames[e]).join('、')}
           </p>)}
         </section>

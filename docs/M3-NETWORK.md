@@ -4,7 +4,11 @@
 
 ## 代理与端口块
 
-默认开启代理协同与 LAN 广播。守护读取本地控制器配置，对中继 IPv4、节点虚拟网段、对端公网 IPv4 和自定义 CIDR 去重。PATCH 携带读回的原始 `enable` 与合并后的 `route-exclude-address`。Mihomo 的 `tunSchema.Enable` 是普通布尔值。提交一个省略此字段的 `tun` 对象会把运行中的开关置为假。守护在写入前复读，在写入后验证，每 30 秒及检测到网络变化时复核。控制器接受的排除项按增量保留。需要收窄旧排除范围时，可先停止相应守护，再从控制器删除对应项。[上游 PATCH 实现](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/configs.go)
+默认开启代理协同与 LAN 广播。守护读取本地控制器配置，对已配置中继或种子的 IPv4 /32、IPv6 /128、节点虚拟网段、对端公网 IPv4 和自定义 CIDR 去重。PATCH 携带读回的原始 `enable` 与合并后的 `route-exclude-address`。Mihomo 的 `tunSchema.Enable` 是普通布尔值。提交一个省略此字段的 `tun` 对象会把运行中的开关置为假。守护在写入前复读，在写入后验证，每 30 秒及检测到网络变化时复核。控制器接受的排除项按增量保留。需要收窄旧排除范围时，可先停止相应守护，再从控制器删除对应项。[上游 PATCH 实现](https://github.com/MetaCubeX/mihomo/blob/Meta/hub/route/configs.go)
+
+「绑定出站网卡」对应本机 `[acceleration].bind_device`。Windows 默认关闭，EasyTier 按系统路由表选择出口，兼容 Tailscale 的 `100.64.0.0/10` 和副网卡上的种子。Linux 和 macOS 默认开启。旧配置自动采用本机平台默认值，手动选择保存在本机。桌面端保存设置会重启本机隧道。
+
+使用系统路由并开启代理协同时，守护在 Sidecar 首次拨号前尝试将已配置中继、种子和虚拟网段加入 Mihomo 排除列表。已连接的控制器写入后未确认排除项时，守护会重试。控制器不可用时依赖系统当前路由。运行期间按网络变化和原有 30 秒周期复核，动态发现的对端仍只自动加入公网地址。
 
 PBA 和自动修改系统端口范围分别选择启用。EasyTier 2.6.4 的 UDP NAT 类型 6、8、9 触发四个区块的探测。每个区块在两个不同的源端口上分别用同一 UDP 套接字向两个不同 IP 的 STUN 服务发起 Binding 请求。两次均观测到目的地无关的映射时，该区块标为 Cone 候选。CLI 和 GUI 区分超时、证据不足和目的地相关映射。建议命令由本机平台生成。Linux 在用户允许并具有写权限时调整当前网络命名空间内的临时端口范围。正常退出或切网时，仅在系统仍保留本次写入值的情况下恢复原值。[EasyTier NAT 枚举](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/proto/common.proto) · [STUN Binding](https://www.rfc-editor.org/rfc/rfc8489.html)
 
@@ -22,7 +26,7 @@ auto_port_range = false
 
 ## LAN 与校内地址
 
-LAN 广播使用 UDP 41109。接收端校验网络密钥派生的 HMAC、时效、来源地址与本机直连网段，再使用对端实际监听的 TCP/UDP 端口。失去信标后租约到期，切网时清理本实例管理的 connector。
+LAN 广播使用 UDP 41109。接收端校验网络密钥派生的 HMAC、来源地址与本机直连网段，并允许双方时钟最多相差 180 秒，再使用对端实际监听的 TCP/UDP 端口。失去信标后租约到期，切网时清理本实例管理的 connector。
 
 两端启用校内加速后，DirectLink 向本地 IGD 申请 180 秒的 TCP/UDP 11010 租约，映射到各自 EasyTier 的实际监听端口。续租和删除都会检查路由器返回的所有者。两端在虚拟网内交换带 HMAC 的元信息，用对端仍在线的实例 ID 校验地址。Zero-TUN 的 TCP 41110 元信息监听器绑定回环，启用此功能后它是 TCP 白名单中的一项。校园 WAN 地址仅用于运行时 connector。设置中的自定义直连网段也可用于公开编址的校园网。已成功交换过地址的设备在切网后若持续收不到对端应答，守护可重启一次本配置所属的 Sidecar 以重新绑定载体。届时原有临时转发需要重新连接。
 
