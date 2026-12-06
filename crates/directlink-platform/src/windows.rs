@@ -14,7 +14,7 @@ use std::{
     ptr::{addr_of_mut, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -25,8 +25,9 @@ use windows_sys::Win32::{
         TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
+        CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
     },
     System::{
         SystemServices::ACCESS_ALLOWED_ACE_TYPE,
@@ -35,6 +36,15 @@ use windows_sys::Win32::{
 };
 
 struct LocalAllocation(*mut c_void);
+impl LocalAllocation {
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
 impl Drop for LocalAllocation {
     fn drop(&mut self) {
         // SAFETY: these Win32 APIs return allocations owned by LocalFree.
@@ -80,7 +90,7 @@ impl User {
         // SAFETY: this aligned allocation holds a successful TOKEN_USER result and its SID.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
-    fn directory_descriptor(&self) -> Result<LocalAllocation> {
+    fn private_descriptor(&self, ace_flags: &str) -> Result<LocalAllocation> {
         unsafe {
             let mut raw = null_mut();
             ensure!(
@@ -94,7 +104,7 @@ impl User {
                 len += 1;
             }
             let sid = String::from_utf16(std::slice::from_raw_parts(raw, len))?;
-            let sddl: Vec<_> = format!("O:{sid}D:P(A;OICI;FA;;;{sid})\0")
+            let sddl: Vec<_> = format!("O:{sid}D:P(A;{ace_flags};FA;;;{sid})\0")
                 .encode_utf16()
                 .collect();
             let mut sd = null_mut();
@@ -157,13 +167,9 @@ impl User {
 }
 pub(super) fn private_dir(path: &Path) -> Result<()> {
     let user = User::current()?;
-    let descriptor = user.directory_descriptor()?;
+    let descriptor = user.private_descriptor("OICI")?;
     let path_w: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
+    let sa = descriptor.security_attributes();
     // Apply the ACL at creation, before children can be opened or created.
     if unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) } == 0 {
         let e = io::Error::last_os_error();
@@ -181,6 +187,33 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
         "expected a private directory"
     );
     user.verify(&f)
+}
+pub(super) fn private_tempfile(dir: &Path) -> Result<tempfile::NamedTempFile> {
+    let user = User::current()?;
+    // Elevated tokens can otherwise assign the Administrators group as file owner.
+    let descriptor = user.private_descriptor("")?;
+    let sa = descriptor.security_attributes();
+    let staged = tempfile::Builder::new().make_in(dir, |path| {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: name and descriptor live through CreateFileW; File owns the new handle.
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_TEMPORARY,
+                null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(File::from_raw_handle(handle))
+        }
+    })?;
+    user.verify(staged.as_file())?;
+    Ok(staged)
 }
 pub(super) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let f = OpenOptions::new()

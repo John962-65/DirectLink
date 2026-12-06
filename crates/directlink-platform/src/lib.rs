@@ -71,7 +71,10 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
 
 fn staged_write<'a>(path: &'a Path, data: &[u8]) -> Result<(NamedTempFile, &'a Path)> {
     let dir = path.parent().context("missing private parent")?;
+    #[cfg(unix)]
     let mut f = NamedTempFile::new_in(dir)?;
+    #[cfg(windows)]
+    let mut f = windows::private_tempfile(dir)?;
     f.write_all(data)?;
     f.as_file().sync_all()?;
     Ok((f, dir))
