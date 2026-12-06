@@ -1,0 +1,26 @@
+[package]
+name = "directlink-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+directlink-platform = { path = "../directlink-platform" }
+fs2 = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
+toml = "0.8"
+url = "2"
+uuid.workspace = true
+wait-timeout = "0.2"
+zeroize = "1"
+hmac = "0.12"
+attohttpc = { version = "0.30", default-features = false }
+roxmltree = "0.21"
+socket2 = "0.6"

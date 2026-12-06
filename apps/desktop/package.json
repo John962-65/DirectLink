@@ -1,0 +1,30 @@
+{
+  "name": "@directlink/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "tauri": "tauri",
+    "prepare:sidecars": "node scripts/stage-sidecars.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "react": "^19",
+    "react-dom": "^19",
+    "qrcode.react": "^4",
+    "lucide-react": "^0.577.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "@tailwindcss/vite": "^4",
+    "tailwindcss": "^4",
+    "typescript": "~5.9.0",
+    "vite": "^7"
+  }
+}

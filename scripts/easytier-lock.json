@@ -1,0 +1,55 @@
+{
+  "version": "2.6.4",
+  "targets": {
+    "darwin-arm64": {
+      "directory": "easytier-macos-aarch64",
+      "sha256": "4be1882d1aa36d31c1d6ba0596f2cf8a097e371f8da124212324b2e0f8df7e4b",
+      "files": {
+        "easytier-core": "6478a522b8637e2bd2ad3adad66ed04a71b35f832bd9889bffaf1863262f6ddf",
+        "easytier-cli": "c700c4fee1a7f35fcc1a048520d40cea477b6cf7bf6d75f423fe1642c1ebc75d"
+      }
+    },
+    "darwin-x64": {
+      "directory": "easytier-macos-x86_64",
+      "sha256": "89fc28a6e6995259d76ce3f11775220e8a21c760e94df91a6a9db30a69b6982e",
+      "files": {
+        "easytier-core": "ddf95a012599e424a632105fc3dc87d15c0a2daaf30a20b71aa95c8f896f9a2f",
+        "easytier-cli": "1e3353fab30614bfb0277b05c8ff5f478394448e678e5a868ac09af3ef9ccf8b"
+      }
+    },
+    "linux-arm64": {
+      "directory": "easytier-linux-aarch64",
+      "sha256": "f533ec25a7ea714e09f645615012200278058525795cc3bb690ff011aec1a70f",
+      "files": {
+        "easytier-core": "7bd504e87cad52edacb9ea84ece7397d0afb911101de623a3dfc4a4dbd9e6bb6",
+        "easytier-cli": "11cd0c957e41057a49e2580ce6490d7bef8bde0a04602e5bd80a4b17cb30b984"
+      }
+    },
+    "linux-x64": {
+      "directory": "easytier-linux-x86_64",
+      "sha256": "61b659eaedba658fa66fe47d17e1426cdd77e5d02fa15fed447bb4357c09dfd6",
+      "files": {
+        "easytier-core": "35b854e0c5853c02733870488c977200f6aa06d09c08d5dc7f9f9e150e7be8d5",
+        "easytier-cli": "8da66644ec50dcf618fccf76780991f52dfbe2939797abc0efe0ef4d4c4d3383"
+      }
+    },
+    "win32-arm64": {
+      "directory": "easytier-windows-arm64",
+      "sha256": "37023f8a3451c9234b17ee2089a03dc344ce90d803b5b359cb6c46682b0549b4",
+      "files": {
+        "easytier-core.exe": "da912e2befd4c59c81228c0dac7e19f0190aa4221475117108ad2f0045b3065d",
+        "easytier-cli.exe": "295852b6d68ab5c675437f19f37e975e90d41814ec76eabc135d3eb367bfccd0",
+        "Packet.dll": "fe56bf638c1f05751a4f36377d71f48fb7f43446e92475eda32dc0f4f2ebd60c"
+      }
+    },
+    "win32-x64": {
+      "directory": "easytier-windows-x86_64",
+      "sha256": "27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84",
+      "files": {
+        "easytier-core.exe": "da7eb2d24b5416f3d3407636949e964a0750e3f9dc53a828cb6799a57ead445d",
+        "easytier-cli.exe": "d8783e851e944b44a9b71b39fd02f227ec0a2a82b3165c55ead5dd32dcde53a1",
+        "Packet.dll": "c7c03a87eac7243ccbe331554624b18803010b740e311fc8cfddb573096eacac"
+      }
+    }
+  }
+}

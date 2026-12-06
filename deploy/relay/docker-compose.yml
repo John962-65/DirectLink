@@ -1,0 +1,60 @@
+x-isolation: &isolation
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  easytier:
+    <<: *isolation
+    image: easytier/easytier:v2.6.4
+    user: "${RELAY_UID:-1000}:${RELAY_GID:-1000}"
+    # Upstream may print its configuration at startup. Keep it out of container logs.
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["exec easytier-core -c /run/directlink/relay.toml -r 127.0.0.1:15888 >/dev/null 2>&1"]
+    volumes:
+      - type: bind
+        source: ${RELAY_CONFIG:?Set RELAY_CONFIG to the absolute path of the private relay.toml}
+        target: /run/directlink/relay.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [backends]
+
+  mux:
+    <<: *isolation
+    build: ./mux
+    depends_on: [easytier]
+    ports:
+      - "${MUX_BIND:-0.0.0.0}:${MUX_PORT:-8443}:8443/tcp"
+    environment:
+      MUX_MAX_CONNECTIONS: "${MUX_MAX_CONNECTIONS:-64}"
+      EASYTIER_BACKEND: easytier:11011
+      RUSTDESK_ID_BACKEND: hbbs:21118
+      RUSTDESK_RELAY_BACKEND: hbbr:21119
+    mem_limit: 96m
+    pids_limit: 280
+    networks: [entry, backends]
+
+  hbbs:
+    <<: *isolation
+    image: rustdesk/rustdesk-server:1.1.15
+    profiles: [rustdesk]
+    command: ["hbbs", "-r", "${RUSTDESK_PUBLIC_HOST:-relay.example.com}:${MUX_PORT:-8443}", "-k", "_"]
+    volumes: [rustdesk-data:/root]
+    networks: [backends]
+
+  hbbr:
+    <<: *isolation
+    image: rustdesk/rustdesk-server:1.1.15
+    profiles: [rustdesk]
+    command: ["hbbr", "-k", "_"]
+    volumes: [rustdesk-data:/root]
+    networks: [backends]
+
+networks:
+  entry: {}
+  backends:
+    internal: true
+volumes:
+  rustdesk-data: {}

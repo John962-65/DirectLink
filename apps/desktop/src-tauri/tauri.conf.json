@@ -1,0 +1,56 @@
+{
+  "productName": "DirectLink",
+  "version": "0.1.0",
+  "identifier": "org.directlink.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm prepare:sidecars --development && pnpm dev",
+    "beforeBuildCommand": "pnpm prepare:sidecars && pnpm build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "DirectLink",
+        "width": 1080,
+        "height": 740,
+        "minWidth": 680,
+        "minHeight": 510
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'",
+      "capabilities": [
+        {
+          "identifier": "main",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb"
+    ],
+    "resources": {
+      "resources/": "easytier/",
+      "../../../LICENSE": "DirectLink-LICENSE.txt"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
+    "category": "Utility",
+    "shortDescription": "Private device connections"
+  }
+}
