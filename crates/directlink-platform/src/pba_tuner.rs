@@ -344,15 +344,35 @@ mod tests {
         assert_eq!(assess(Some(6), &probe).state, "inconclusive");
     }
     #[test]
+    fn stun_targets_require_distinct_ips() {
+        let probe = StunProbe::resolve(&[
+            "192.0.2.1:3478".into(),
+            "192.0.2.1:3479".into(),
+            "192.0.2.2:3478".into(),
+        ]);
+        assert_eq!(
+            probe.0,
+            [
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 3478),
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 3478)
+            ]
+        );
+    }
+    #[test]
     fn binding_matches_transaction_and_source_socket_across_destinations() {
-        let a = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        let b = UdpSocket::bind(("127.0.0.2", 0)).unwrap();
-        let source = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let source_addr = source.local_addr().unwrap();
         std::thread::scope(|s| {
             for server in [&a, &b] {
+                server
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 s.spawn(move || {
                     let mut buf = [0; 32];
                     let (_, from) = server.recv_from(&mut buf).unwrap();
+                    assert_eq!(from, source_addr);
                     buf[0..4].copy_from_slice(&[1, 1, 0, 12]);
                     buf[20..28].copy_from_slice(&[0, 32, 0, 8, 0, 1, 0x21, 0x13]);
                     buf[28..32].copy_from_slice(&[192 ^ 0x21, 0 ^ 0x12, 2 ^ 0xa4, 11 ^ 0x42]);
