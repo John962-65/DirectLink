@@ -1,7 +1,9 @@
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use directlink_core::{
-    config::{create_invite, parse_invite, Network, Profile, DEFAULT_SUBNET, INVITE_LIMIT},
+    config::{
+        create_invite, parse_invite, Network, Profile, SignalingMode, DEFAULT_SUBNET, INVITE_LIMIT,
+    },
     daemon::{self, Request},
     diagnostics::{diagnose, Format},
     secret::{install, NativeStore, Secret, SecretStore},
@@ -41,6 +43,9 @@ struct Device {
 enum Action {
     /// Create a private network and device profile.
     Init {
+        /// lan, community, or self-hosted.
+        #[arg(long)]
+        signaling: Option<SignalingMode>,
         #[arg(long, default_value = "directlink")]
         network_name: String,
         #[arg(long)]
@@ -54,6 +59,8 @@ enum Action {
     Pair(Pair),
     /// Print the configured overlay subnet for service installation.
     ProfileSubnet,
+    /// Leave this network and delete its profile and credential.
+    Leave,
     /// Manage the optional system service's IPv4 routing journal.
     #[cfg(target_os = "linux")]
     LinuxRules {
@@ -172,6 +179,7 @@ fn main() -> Result<()> {
     let store = NativeStore(&home);
     let value = match opts.command {
         Action::Init {
+            signaling,
             network_name,
             relay,
             subnet,
@@ -179,6 +187,7 @@ fn main() -> Result<()> {
         } => {
             let p = Profile::new(
                 Network {
+                    signaling,
                     network_name,
                     relay_urls: relay,
                     subnet_cidr: subnet.parse()?,
@@ -217,6 +226,7 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Action::LinuxRules { .. } => unreachable!(),
+        Action::Leave => daemon::request(&home, Request::LeaveNetwork)?,
         Action::ProfileSubnet => {
             println!("{}", Profile::load(&home)?.network.subnet_cidr);
             return Ok(());

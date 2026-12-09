@@ -18,6 +18,15 @@ pub(super) struct Message {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Content {
+    AuthQuery {
+        to: Uuid,
+        challenge: Uuid,
+    },
+    AuthInfo {
+        to: Uuid,
+        challenge: Uuid,
+        authorization: super::Authorization,
+    },
     Lan {
         ip: Ipv4Addr,
         ports: Ports,
@@ -35,7 +44,7 @@ pub(super) enum Content {
 }
 #[derive(Clone)]
 pub(crate) struct GroupKey(Zeroizing<[u8; 32]>);
-const CLOCK_SKEW_SECS: u64 = 180;
+pub(super) const CLOCK_SKEW_SECS: u64 = 180;
 fn clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -53,6 +62,10 @@ impl GroupKey {
         Hmac::<Sha256>::new_from_slice(self.0.as_ref()).expect("HMAC key")
     }
     pub(super) fn sign(&self, from: Uuid, content: Content) -> Vec<u8> {
+        let auth = matches!(
+            content,
+            Content::AuthQuery { .. } | Content::AuthInfo { .. }
+        );
         let bytes = serde_json::to_vec(&Message {
             from,
             time: clock(),
@@ -60,6 +73,9 @@ impl GroupKey {
         })
         .expect("beacon serialization");
         let mut mac = self.mac();
+        if auth {
+            mac.update(b"DirectLink auth metadata v1\0");
+        }
         mac.update(&bytes);
         let mut data = mac.finalize().into_bytes().to_vec();
         data.extend(bytes);
@@ -75,9 +91,24 @@ impl GroupKey {
         let (tag, bytes) = data.split_at(32);
         let mut mac = self.mac();
         mac.update(bytes);
-        mac.verify_slice(tag).ok()?;
+        let auth = if mac.verify_slice(tag).is_ok() {
+            false
+        } else {
+            let mut mac = self.mac();
+            mac.update(b"DirectLink auth metadata v1\0");
+            mac.update(bytes);
+            mac.verify_slice(tag).ok()?;
+            true
+        };
         let msg: Message = serde_json::from_slice(bytes).ok()?;
-        (msg.from != me && !msg.from.is_nil() && msg.time.abs_diff(now) <= CLOCK_SKEW_SECS)
+        (auth
+            == matches!(
+                msg.content,
+                Content::AuthQuery { .. } | Content::AuthInfo { .. }
+            )
+            && msg.from != me
+            && !msg.from.is_nil()
+            && msg.time.abs_diff(now) <= CLOCK_SKEW_SECS)
             .then_some(msg)
     }
 }
@@ -103,6 +134,38 @@ mod tests {
                 assert_eq!(key.verify_at(&bytes, me, now).is_some(), accepted);
             }
         }
+    }
+    #[test]
+    fn auth_frames_require_the_right_group_domain_recipient_and_unused_challenge() {
+        use super::super::{auth::Challenges, metadata_source};
+        let profile = Profile::fixture();
+        let key = GroupKey::derive(&profile, &Secret::generate());
+        let other = GroupKey::derive(&profile, &Secret::generate());
+        let (client, server, nonce) = (Uuid::new_v4(), profile.node_id, Uuid::new_v4());
+        let content = Content::AuthQuery {
+            to: server,
+            challenge: nonce,
+        };
+        let mut bytes = key.sign(client, content);
+        let msg = key.verify(&bytes, server).unwrap();
+        assert!(other.verify(&bytes, server).is_none());
+        assert!(key
+            .verify_at(&bytes, server, msg.time + CLOCK_SKEW_SECS + 1)
+            .is_none());
+        let mut challenges = Challenges::default();
+        let now = std::time::Instant::now();
+        assert!(challenges.reply(Uuid::new_v4(), &msg, now).is_none());
+        assert!(
+            matches!(challenges.reply(server, &msg, now), Some(Content::AuthInfo {to, challenge, ..}) if to == client && nonce == challenge)
+        );
+        assert!(challenges.reply(server, &msg, now).is_none());
+        let mut legacy_mac = key.mac();
+        legacy_mac.update(&bytes[32..]);
+        bytes[..32].copy_from_slice(&legacy_mac.finalize().into_bytes());
+        assert!(key.verify(&bytes, server).is_none());
+        assert!(metadata_source(&profile, Ipv4Addr::LOCALHOST));
+        assert!(metadata_source(&profile, profile.virtual_ip));
+        assert!(!metadata_source(&profile, Ipv4Addr::new(192, 0, 2, 20)));
     }
     #[test]
     fn rejects_tampering_reflection_and_other_groups() {

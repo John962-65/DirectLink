@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/directlink-core", "crates/directlink-platform", "crates/directlinkd", "deploy/relay/mux", "apps/desktop/src-tauri"]
+members = ["crates/directlink-bridge", "crates/directlink-core", "crates/directlink-platform", "crates/directlinkd", "deploy/relay/mux", "apps/desktop/src-tauri"]
 resolver = "2"
 
 [workspace.package]

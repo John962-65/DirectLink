@@ -107,17 +107,26 @@ fn on_path(names: &[&str]) -> Option<PathBuf> {
             .find(|p| executable(p))
     })
 }
-fn ssh_args(device: Uuid, port: u16) -> Vec<OsString> {
-    [
-        "-o".to_owned(),
-        format!("HostKeyAlias=directlink-{device}"),
+pub fn valid_ssh_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.@\\$".contains(c))
+}
+fn ssh_args(device: Uuid, port: u16, username: Option<&str>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-o".into(),
+        format!("HostKeyAlias=directlink-{device}").into(),
         "-p".into(),
-        port.to_string(),
-        "127.0.0.1".into(),
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect()
+        port.to_string().into(),
+    ];
+    if let Some(user) = username {
+        args.extend(["-l".into(), user.into()]);
+    }
+    args.push("127.0.0.1".into());
+    args
 }
 #[cfg(any(windows, target_os = "linux"))]
 fn named(path: &Path, name: &str) -> bool {
@@ -130,11 +139,26 @@ pub trait ClientLauncher {
 }
 impl ClientLauncher for Installed {
     fn launch(&self, target: SocketAddrV4, device: Uuid, temporary: &Path) -> Result<()> {
+        self.launch_with_ssh_username(target, device, temporary, None)
+    }
+}
+impl Installed {
+    pub fn launch_with_ssh_username(
+        &self,
+        target: SocketAddrV4,
+        device: Uuid,
+        temporary: &Path,
+        username: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            username.is_none_or(valid_ssh_username),
+            "invalid SSH login name"
+        );
         ensure!(
             *target.ip() == Ipv4Addr::LOCALHOST && target.port() > 0,
             "invalid local endpoint"
         );
-        let mut cmd = native::command(self.kind, &self.path, target, device, temporary)?;
+        let mut cmd = native::command(self.kind, &self.path, target, device, temporary, username)?;
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -167,7 +191,17 @@ mod tests {
     #[test]
     fn ssh_identity_ignores_ephemeral_port() {
         let id = Uuid::new_v4();
-        assert_eq!(ssh_args(id, 40000)[1], ssh_args(id, 50000)[1]);
-        assert_ne!(ssh_args(id, 40000)[1], ssh_args(Uuid::new_v4(), 40000)[1]);
+        let domain_user = r"FIXTURE\tester";
+        assert!(valid_ssh_username(domain_user));
+        assert!(!valid_ssh_username("-oProxyCommand") && !valid_ssh_username("bad;name"));
+        assert_eq!(
+            &ssh_args(id, 40000, Some(domain_user))[4..],
+            ["-l", domain_user, "127.0.0.1"]
+        );
+        assert_eq!(ssh_args(id, 40000, None)[1], ssh_args(id, 50000, None)[1]);
+        assert_ne!(
+            ssh_args(id, 40000, None)[1],
+            ssh_args(Uuid::new_v4(), 40000, None)[1]
+        );
     }
 }

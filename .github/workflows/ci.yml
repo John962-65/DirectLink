@@ -29,15 +29,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --all-targets
       - run: cargo test --locked --workspace
-      - name: Two forwarding rounds with native EasyTier 2.6.4
+      - name: Native EasyTier forwarding, authenticated metadata and leave
         run: |
           node scripts/fetch-easytier.mjs
-          cargo test --locked -p directlink-core sidecar::forward_lifecycle::two_rounds_after_all_user_forwards_are_removed -- --exact --ignored
+          cargo test --locked -p directlink-core sidecar::forward_lifecycle:: -- --ignored --test-threads=1
       - run: cargo clippy --locked --workspace -- -D warnings
       - if: runner.os == 'Linux'
         name: Isolated Linux integration
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap iproute2 iputils-ping
+          cargo test --locked -p directlink-bridge --test lifecycle -- --ignored
           cargo build --locked -p directlinkd
           bash scripts/test-install-linux.sh
           python3 scripts/verify-diagnostics-linux.py target/debug/directlinkd

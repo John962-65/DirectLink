@@ -1,3 +1,6 @@
+mod auth;
+pub(crate) use auth::query_auth;
+pub use auth::{AuthMetadata, Authorization};
 mod beacon;
 mod connectors;
 mod igd;
@@ -148,6 +151,12 @@ fn read_message(s: &mut TcpStream, key: &GroupKey, me: Uuid) -> Result<beacon::M
     key.verify(&data[..n], me)
         .ok_or_else(|| anyhow::anyhow!("invalid metadata authentication"))
 }
+fn metadata_source(p: &Profile, ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || (p.network.subnet_cidr.contains(&ip)
+            && ip > p.network.relay_ip()
+            && ip < p.network.subnet_cidr.broadcast())
+}
 fn serve_meta(
     listener: TcpListener,
     learned: std::sync::mpsc::SyncSender<(Uuid, Ipv4Addr)>,
@@ -159,19 +168,29 @@ fn serve_meta(
     if listener.set_nonblocking(true).is_err() {
         return;
     }
+    let mut challenges = auth::Challenges::default();
     while !stop.load(Ordering::Acquire) {
         let Ok((mut stream, SocketAddr::V4(src))) = listener.accept() else {
             thread::park_timeout(Duration::from_millis(50));
             continue;
         };
-        if !src.ip().is_loopback() && !p.network.subnet_cidr.contains(src.ip()) {
+        if !metadata_source(p, *src.ip()) {
             continue;
+        }
+        let _ = stream.set_nonblocking(false);
+        let Ok(msg) = read_message(&mut stream, &key, p.node_id) else {
+            continue;
+        };
+        if p.auth_metadata {
+            if let Some(reply) = challenges.reply(p.node_id, &msg, Instant::now()) {
+                let _ = write_message(&mut stream, &key.sign(p.node_id, reply));
+                continue;
+            }
         }
         let Some(ip) = *wan.lock().unwrap() else {
             continue;
         };
-        let _ = stream.set_nonblocking(false);
-        let Ok(beacon::Message {
+        let beacon::Message {
             from,
             content:
                 Content::Query {
@@ -180,7 +199,7 @@ fn serve_meta(
                     ip: remote,
                 },
             ..
-        }) = read_message(&mut stream, &key, p.node_id)
+        } = msg
         else {
             continue;
         };

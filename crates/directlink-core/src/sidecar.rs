@@ -1,5 +1,5 @@
 use crate::{
-    config::{Profile, Protocol, Transport},
+    config::{Profile, Protocol, SignalingMode, Transport},
     easytier_cli::{command, Cli, EasyTierClient, Rule, Whitelist},
     forwarder::SMOLTCP_ANCHOR,
     secret::Secret,
@@ -22,6 +22,38 @@ pub struct Binaries {
     cli: PathBuf,
 }
 impl Binaries {
+    /// The M0 Windows x64 pair from DirectDesk workflow 48109353352.
+    pub const WINDOWS_ZERO_NPCAP_SHA256: [&'static str; 2] = [
+        "56e3f5137011d0947c4ec6ecbe76663d5e2e652e00b3485d85987fcde2cf6f70",
+        "9a6a665623c2d6265db73a3784e15c048c0f0afa1982681c2c07a7e22cc8ab2a",
+    ];
+    pub fn embedded(directory: Option<&Path>) -> Result<Self> {
+        let bins = Self::locate(directory)?;
+        bins.verify_embedded()?;
+        Ok(bins)
+    }
+    pub(crate) fn verify_embedded(&self) -> Result<()> {
+        if cfg!(windows) {
+            ensure!(
+                cfg!(target_arch = "x86_64"),
+                "no embedded sidecar pin for this Windows architecture"
+            );
+            self.verify(Self::WINDOWS_ZERO_NPCAP_SHA256)?;
+        }
+        Ok(())
+    }
+    fn verify(&self, expected: [&str; 2]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        for (path, digest) in [&self.core, &self.cli].into_iter().zip(expected) {
+            let mut sha = Sha256::new();
+            std::io::copy(&mut fs::File::open(path)?, &mut sha)?;
+            ensure!(
+                format!("{:x}", sha.finalize()) == digest,
+                "embedded sidecar digest mismatch"
+            );
+        }
+        Ok(())
+    }
     pub fn locate(directory: Option<&Path>) -> Result<Self> {
         let exe = std::env::current_exe()?;
         let parent = exe.parent().context("cannot locate executable directory")?;
@@ -78,6 +110,11 @@ struct Flags {
     enable_quic_proxy: bool,
     disable_tcp_hole_punching: bool,
     private_mode: bool,
+    p2p_only: bool,
+    relay_network_whitelist: &'static str,
+    relay_all_peer_rpc: bool,
+    encryption_algorithm: &'static str,
+    disable_udp_hole_punching: bool,
     enable_encryption: bool,
     disable_upnp: bool,
 }
@@ -89,6 +126,10 @@ struct Config<'a> {
     ipv4: String,
     dhcp: bool,
     listeners: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stun_servers: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stun_servers_v6: Option<&'a [String]>,
     tcp_whitelist: Vec<String>,
     udp_whitelist: Vec<String>,
     #[serde(skip_serializing_if = "<[Rule]>::is_empty")]
@@ -121,6 +162,7 @@ fn render(p: &Profile, secret: &Secret, relay: bool) -> Result<Zeroizing<String>
     } else {
         crate::devices::advertised_hostname(name)
     };
+    let lan = !relay && p.network.signaling == Some(SignalingMode::Lan);
     let c = Config {
         instance_id: if relay { Uuid::new_v4() } else { p.node_id },
         instance_name: name,
@@ -128,6 +170,8 @@ fn render(p: &Profile, secret: &Secret, relay: bool) -> Result<Zeroizing<String>
         ipv4: format!("{}/{}", ip, p.network.subnet_cidr.prefix_len()),
         dhcp: false,
         listeners: if relay { &listeners } else { &p.listeners },
+        stun_servers: lan.then_some(&[]),
+        stun_servers_v6: lan.then_some(&[]),
         tcp_whitelist: ports(Protocol::Tcp),
         udp_whitelist: ports(Protocol::Udp),
         port_forward: if relay { &[] } else { &[SMOLTCP_ANCHOR] },
@@ -154,6 +198,11 @@ fn render(p: &Profile, secret: &Secret, relay: bool) -> Result<Zeroizing<String>
             enable_quic_proxy: !relay && p.transport == Transport::Quic,
             disable_tcp_hole_punching: true,
             private_mode: true,
+            p2p_only: !relay && p.network.mode() != SignalingMode::SelfHosted,
+            relay_network_whitelist: "",
+            relay_all_peer_rpc: false,
+            encryption_algorithm: "aes-gcm",
+            disable_udp_hole_punching: lan,
             enable_encryption: true,
             disable_upnp: true,
         },
@@ -169,7 +218,7 @@ pub fn export_relay(p: &Profile, secret: &Secret, directory: &Path) -> Result<Pa
 }
 fn ports(p: &Profile, proto: Protocol) -> Vec<u16> {
     let mut ports = p.ports(proto);
-    if proto == Protocol::Tcp && p.acceleration.upnp {
+    if proto == Protocol::Tcp && (p.acceleration.upnp || p.auth_metadata) {
         ports.retain(|n| *n != 0);
         ports.push(crate::config::METADATA_PORT);
         ports.sort_unstable();
@@ -205,7 +254,14 @@ pub(crate) fn control_listener(p: &Profile) -> Result<TcpListener> {
     for _ in 0..32 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        if !p.services.values().any(|s| s.port == port) {
+        if port != crate::config::METADATA_PORT
+            && !p
+                .forward_ports
+                .values()
+                .flat_map(|v| v.values())
+                .any(|n| *n == port)
+            && !p.services.values().any(|s| s.port == port)
+        {
             return Ok(listener);
         }
     }
@@ -223,7 +279,7 @@ pub(crate) struct Sidecar {
 }
 impl Sidecar {
     pub fn start(home: &Path, bins: &Binaries, p: &Profile, secret: &Secret) -> Result<Self> {
-        let metadata = if p.acceleration.upnp {
+        let metadata = if p.acceleration.upnp || p.auth_metadata {
             Some(
                 directlink_platform::network::metadata_listener(
                     p.virtual_ip,
@@ -274,6 +330,17 @@ impl Sidecar {
             }
         }
     }
+    pub(crate) fn shutdown(&mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            if let Err(err) = self.child.kill() {
+                if self.child.try_wait()?.is_none() {
+                    return Err(err.into());
+                }
+            }
+            self.child.wait()?;
+        }
+        crate::secret::remove_if_present(&self.config)
+    }
     pub fn running(&mut self) -> Result<bool> {
         Ok(self.child.try_wait()?.is_none())
     }
@@ -298,6 +365,7 @@ mod tests {
     fn old_profiles_use_native_binding_default_and_an_explicit_choice_wins() {
         let mut p = Profile::new(
             Network {
+                signaling: None,
                 network_name: "test".into(),
                 subnet_cidr: DEFAULT_SUBNET.parse().unwrap(),
                 relay_urls: vec!["tcp://100.64.0.7:11010".into()],
@@ -325,6 +393,7 @@ mod tests {
     fn config_uses_node_address_with_both_protocols_closed() {
         let p = Profile::new(
             Network {
+                signaling: None,
                 network_name: "test".into(),
                 subnet_cidr: DEFAULT_SUBNET.parse().unwrap(),
                 relay_urls: vec![],
@@ -363,6 +432,7 @@ mod tests {
     fn campus_exposes_only_the_reserved_metadata_service() {
         let mut p = Profile::new(
             Network {
+                signaling: None,
                 network_name: "sample".into(),
                 subnet_cidr: DEFAULT_SUBNET.parse().unwrap(),
                 relay_urls: vec![],
@@ -384,5 +454,80 @@ mod tests {
         p.acceleration.upnp = false;
         assert!(p.validate().is_ok());
         assert_eq!(expected(&p).tcp_ports, ["0"]);
+    }
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+    use crate::config::{create_invite, parse_invite};
+    #[test]
+    fn explicit_modes_roundtrip_and_bind_the_data_plane_policy() -> Result<()> {
+        let secret = Secret::generate();
+        let mut p = Profile::fixture();
+        for mode in [
+            SignalingMode::Lan,
+            SignalingMode::Community,
+            SignalingMode::SelfHosted,
+        ] {
+            p.network.signaling = Some(mode);
+            p.network.relay_urls = if mode == SignalingMode::Lan {
+                vec![]
+            } else {
+                vec!["wss://relay.example.com/".into()]
+            };
+            let invite = create_invite(&p.invite_network(vec![])?, &secret)?;
+            ensure!(invite.starts_with("directlink://join?v=2"));
+            ensure!(parse_invite(&invite.replace("?v=2", "?v=1")).is_err());
+            let (parsed, _) = parse_invite(&invite)?;
+            assert_eq!(parsed.signaling, Some(mode));
+            let t: toml::Value = toml::from_str(&render(&p, &secret, false)?)?;
+            assert_eq!(t["flags"]["private_mode"].as_bool(), Some(true));
+            assert_eq!(
+                t["flags"]["p2p_only"].as_bool(),
+                Some(mode != SignalingMode::SelfHosted)
+            );
+            assert_eq!(t["flags"]["encryption_algorithm"].as_str(), Some("aes-gcm"));
+            assert_eq!(t["flags"]["relay_network_whitelist"].as_str(), Some(""));
+            assert_eq!(
+                t["peer"].as_array().unwrap().len(),
+                usize::from(mode != SignalingMode::Lan)
+            );
+            assert_eq!(t.get("stun_servers").is_some(), mode == SignalingMode::Lan);
+            let relay: toml::Value = toml::from_str(&render(&p, &secret, true)?)?;
+            assert_eq!(relay["flags"]["p2p_only"].as_bool(), Some(false));
+            if mode == SignalingMode::Lan {
+                p.network
+                    .relay_urls
+                    .push("tcp://relay.example.com:11010".into());
+            } else {
+                p.network.relay_urls.clear();
+            }
+            assert!(p.validate().is_err());
+        }
+        p.network.signaling = None;
+        p.network.relay_urls = vec!["wss://relay.example.com/".into()];
+        assert_eq!(
+            parse_invite(&create_invite(&p.network, &secret)?)?.0.mode(),
+            SignalingMode::SelfHosted
+        );
+        Ok(())
+    }
+    #[test]
+    fn either_binary_mismatch_rejects_the_embedded_pair() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let bins = Binaries {
+            core: dir.path().join("core"),
+            cli: dir.path().join("cli"),
+        };
+        fs::write(&bins.core, b"core")?;
+        fs::write(&bins.cli, b"cli")?;
+        let core = format!("{:x}", Sha256::digest(b"core"));
+        let cli = format!("{:x}", Sha256::digest(b"cli"));
+        bins.verify([&core, &cli])?;
+        assert!(bins.verify([&core, &core]).is_err());
+        assert!(bins.verify([&cli, &cli]).is_err());
+        Ok(())
     }
 }

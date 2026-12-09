@@ -33,6 +33,7 @@ pub(super) fn command(
     addr: SocketAddrV4,
     id: Uuid,
     _: &Path,
+    username: Option<&str>,
 ) -> Result<Command> {
     let mut cmd = Command::new(path);
     match kind {
@@ -43,7 +44,7 @@ pub(super) fn command(
             if named(&terminal, "wt") {
                 cmd.arg("new-tab");
             }
-            cmd.arg(path).args(ssh_args(id, addr.port()));
+            cmd.arg(path).args(ssh_args(id, addr.port(), username));
         }
         Client::Rustdesk => {
             cmd.args(["--connect", &addr.to_string()]);

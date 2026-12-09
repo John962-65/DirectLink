@@ -115,6 +115,18 @@ pub fn credential(account: &str) -> Result<keyring::Entry> {
         .context("cannot open system credential store")
 }
 
+/// Idempotent deletion lets a profile leave transaction resume after a crash.
+pub fn remove_credential(account: &str) -> Result<()> {
+    match credential(account)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => bail!("could not remove credential from system keyring"),
+    }
+}
+
+pub fn sync_directory(path: &Path) -> Result<()> {
+    Ok(os::sync_directory(path)?)
+}
+
 pub fn interface_networks() -> Vec<(u32, u32)> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()

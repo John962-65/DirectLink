@@ -45,6 +45,7 @@ pub(super) fn command(
     addr: SocketAddrV4,
     id: Uuid,
     temp: &Path,
+    username: Option<&str>,
 ) -> Result<Command> {
     let app = app_bundle(kind, path);
     let mut cmd = if app {
@@ -74,7 +75,7 @@ end run"#;
             cmd = Command::new("/usr/bin/osascript");
             cmd.args(["-e", SCRIPT, "--"])
                 .arg(path)
-                .args(ssh_args(id, addr.port()));
+                .args(ssh_args(id, addr.port(), username));
         }
         Client::Rustdesk => {
             if app {

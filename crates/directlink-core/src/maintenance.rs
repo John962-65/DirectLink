@@ -83,7 +83,7 @@ impl Maintenance {
             let (cli, p, stop, shared) = (cli.clone(), p.clone(), stop.clone(), report.clone());
             workers.push(thread::spawn(move || pba(&cli, &p, &stop, &shared)));
         }
-        if p.acceleration.lan || p.acceleration.upnp {
+        if p.acceleration.lan || p.acceleration.upnp || p.auth_metadata {
             let (stop, shared) = (stop.clone(), report.clone());
             workers.push(thread::spawn(move || {
                 discovery::run(&cli, &p, key, meta, &stop, |s| {
@@ -243,6 +243,7 @@ mod tests {
     fn configured_routes_cover_public_vpn_and_dual_stack_relays() {
         let mut p = Profile::new(
             crate::config::Network {
+                signaling: None,
                 network_name: "test".into(),
                 subnet_cidr: "10.144.0.0/16".parse().unwrap(),
                 relay_urls: [

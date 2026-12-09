@@ -64,10 +64,31 @@ fn default_services() -> BTreeMap<String, Service> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signaling: Option<SignalingMode>,
     pub network_name: String,
     pub relay_urls: Vec<String>,
     #[serde(default = "default_subnet")]
     pub subnet_cidr: Ipv4Net,
+}
+/// Missing modes are v1 profiles: explicit seeds historically allowed relay traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignalingMode {
+    Lan,
+    Community,
+    SelfHosted,
+}
+impl std::str::FromStr for SignalingMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "lan" => Ok(Self::Lan),
+            "community" => Ok(Self::Community),
+            "self-hosted" => Ok(Self::SelfHosted),
+            _ => bail!("expected lan, community or self-hosted"),
+        }
+    }
 }
 fn default_subnet() -> Ipv4Net {
     DEFAULT_SUBNET.parse().unwrap()
@@ -103,6 +124,13 @@ pub fn validate_endpoint(s: &str, listener: bool) -> Result<()> {
     Ok(())
 }
 impl Network {
+    pub fn mode(&self) -> SignalingMode {
+        self.signaling.unwrap_or(if self.relay_urls.is_empty() {
+            SignalingMode::Lan
+        } else {
+            SignalingMode::SelfHosted
+        })
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(valid_label(&self.network_name), "invalid network name");
         let net = self.subnet_cidr;
@@ -114,6 +142,10 @@ impl Network {
                     .iter()
                     .any(|s| s.parse::<Ipv4Net>().unwrap().contains(&net)),
             "choose a private IPv4 subnet with at least six usable addresses"
+        );
+        ensure!(
+            (self.mode() == SignalingMode::Lan) == self.relay_urls.is_empty(),
+            "LAN takes no seed and public or self-hosted signaling requires a seed"
         );
         ensure!(self.relay_urls.len() <= 16, "too many relays");
         for u in &self.relay_urls {
@@ -169,6 +201,13 @@ pub struct Profile {
     pub services: BTreeMap<String, Service>,
     #[serde(default)]
     pub transport: Transport,
+    /// Local only. Outer key is the persistent instance UUID from the authenticated route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forward_ports: BTreeMap<Uuid, BTreeMap<String, u16>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ssh_usernames: BTreeMap<Uuid, String>,
+    #[serde(default)]
+    pub auth_metadata: bool,
     #[serde(default)]
     pub acceleration: Acceleration,
 }
@@ -212,6 +251,9 @@ impl Profile {
             },
             services: default_services(),
             transport: Transport::default(),
+            forward_ports: BTreeMap::new(),
+            ssh_usernames: BTreeMap::new(),
+            auth_metadata: false,
             acceleration: Default::default(),
         };
         p.virtual_ip = p.available_ip(&BTreeSet::new())?;
@@ -223,7 +265,7 @@ impl Profile {
         if !seeds.is_empty() {
             network.relay_urls = seeds;
         }
-        if network.relay_urls.is_empty() {
+        if network.signaling.is_none() && network.relay_urls.is_empty() {
             let local = directlink_platform::interface_ipv4s()?;
             let mut candidates = BTreeSet::new();
             for listener in &self.listeners {
@@ -299,12 +341,33 @@ impl Profile {
             "STUN 地址需使用 host:port"
         );
         ensure!(
-            !a.upnp
+            !(a.upnp || self.auth_metadata)
                 || !self
                     .services
                     .values()
                     .any(|s| s.port == METADATA_PORT && s.protocols.contains(&Protocol::Tcp)),
-            "校内发现需要保留 TCP 41110"
+            "元数据服务需要保留 TCP 41110"
+        );
+        let mut assigned = BTreeSet::new();
+        for (device, services) in &self.forward_ports {
+            ensure!(
+                !device.is_nil() && !services.is_empty(),
+                "invalid forward device"
+            );
+            for (service, port) in services {
+                ensure!(
+                    valid_label(service.trim_start_matches('@'))
+                        && crate::forwarder::STABLE_PORTS.contains(port)
+                        && assigned.insert(*port),
+                    "invalid stable forward reservation"
+                );
+            }
+        }
+        ensure!(
+            self.ssh_usernames.len() <= 4096
+                && self.ssh_usernames.iter().all(|(id, name)| !id.is_nil()
+                    && directlink_platform::launcher::valid_ssh_username(name)),
+            "invalid SSH username preference"
         );
         ensure!(self.services.len() <= 128, "too many services");
         for (name, service) in &self.services {
@@ -314,6 +377,20 @@ impl Profile {
             );
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self::new(
+            Network {
+                signaling: Some(SignalingMode::Lan),
+                network_name: "fixture".into(),
+                relay_urls: vec![],
+                subnet_cidr: default_subnet(),
+            },
+            None,
+            vec!["tcp://127.0.0.1:0".into()],
+        )
+        .unwrap()
     }
     pub fn ports(&self, protocol: Protocol) -> Vec<u16> {
         let unique: BTreeSet<_> = self
@@ -329,7 +406,10 @@ impl Profile {
         }
     }
     pub fn load(home: &Path) -> Result<Self> {
-        let bytes = directlink_platform::read_private(&home.join("config.toml"))
+        Self::load_path(&home.join("config.toml"))
+    }
+    pub(crate) fn load_path(path: &Path) -> Result<Self> {
+        let bytes = directlink_platform::read_private(path)
             .context("read profile; use init or pair join first")?;
         let p: Self = toml::from_str(std::str::from_utf8(&bytes)?)
             .map_err(|_| anyhow!("invalid config.toml"))?;
@@ -360,6 +440,8 @@ pub fn try_owner(home: &Path) -> Result<Option<File>> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invite {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signaling: Option<SignalingMode>,
     network_name: String,
     network_secret: String,
     relay_urls: Vec<String>,
@@ -375,6 +457,7 @@ impl Drop for Invite {
 pub fn create_invite(network: &Network, secret: &Secret) -> Result<Zeroizing<String>> {
     network.validate()?;
     let i = Invite {
+        signaling: network.signaling,
         network_name: network.network_name.clone(),
         network_secret: secret.expose().to_owned(),
         relay_urls: network.relay_urls.clone(),
@@ -382,7 +465,8 @@ pub fn create_invite(network: &Network, secret: &Secret) -> Result<Zeroizing<Str
     };
     let payload = Zeroizing::new(serde_json::to_vec(&i)?);
     Ok(Zeroizing::new(format!(
-        "directlink://join?v=1&d={}",
+        "directlink://join?v={}&d={}",
+        if network.signaling.is_some() { 2 } else { 1 },
         B64.encode(&*payload)
     )))
 }
@@ -408,7 +492,7 @@ pub fn parse_invite(uri: &str) -> Result<(Network, Secret)> {
         }
     }
     ensure!(
-        version.as_deref() == Some("1"),
+        matches!(version.as_deref(), Some("1" | "2")),
         "unsupported invite version"
     );
     let bytes = Zeroizing::new(
@@ -417,7 +501,12 @@ pub fn parse_invite(uri: &str) -> Result<(Network, Secret)> {
     );
     let i: Invite =
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid invite payload"))?;
+    ensure!(
+        (version.as_deref() == Some("2")) == i.signaling.is_some(),
+        "invite mode/version mismatch"
+    );
     let network = Network {
+        signaling: i.signaling,
         network_name: i.network_name.clone(),
         relay_urls: i.relay_urls.clone(),
         subnet_cidr: i.subnet_cidr,
@@ -430,6 +519,7 @@ mod tests {
     use super::*;
     pub fn network() -> Network {
         Network {
+            signaling: None,
             network_name: "fixture".into(),
             relay_urls: vec!["ws://relay.example.com:8443/".into()],
             subnet_cidr: default_subnet(),

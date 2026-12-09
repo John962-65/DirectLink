@@ -69,3 +69,5 @@ cargo build --release -p directlinkd
 推送 `vX.Y.Z` 标签后，构建版本取自标签。发布工作流会在三端原生构建，按哈希锁定 EasyTier 并生成安装包、各平台守护程序与校验清单。 / Push a semantic version tag to version the native installers and daemon binaries, fetch hash-locked Sidecars and publish a checksum manifest. [CI](.github/workflows/ci.yml) · [Release](.github/workflows/release.yml) · [Archived project plan](docs/directlink_project_plan.md)
 
 DirectLink 源码采用 Apache-2.0。随包的 EasyTier 采用 LGPL-3.0。 / DirectLink is licensed under Apache-2.0. The bundled EasyTier processes are licensed under LGPL-3.0. [License](LICENSE) · [Third-party notices and source](THIRD_PARTY_NOTICES.md)
+
+嵌入 RustDesk 或其他 Rust 桌面端时，使用 `directlink-bridge` 的异步 API 和 `core-v0.2.0` 核心库标签。 / Embed the async Rust facade and pin the core tag. [Embedding DirectLink](crates/directlink-bridge/README.md)

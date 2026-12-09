@@ -2,13 +2,16 @@ use crate::{
     config::{Profile, Protocol, Service},
     easytier_cli::{ForwardControl, Peer, Rule},
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket},
+    path::Path,
 };
+use uuid::Uuid;
 
 // In 2.6.4 the last removal drops the smoltcp stack. A subsequent add with the
 // same VIP cannot recreate it. Bind port 0 lets the OS allocate a loopback socket;
@@ -18,6 +21,17 @@ pub(crate) const SMOLTCP_ANCHOR: Rule = Rule {
     bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
     destination: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
 };
+
+pub const STABLE_PORTS: std::ops::RangeInclusive<u16> = 42000..=48999;
+fn initial_port(identity: &[u8], service: &str) -> u16 {
+    let mut hash = Sha256::new();
+    hash.update(b"DirectLink forward v1\0");
+    hash.update(identity);
+    hash.update([0]);
+    hash.update(service.as_bytes());
+    let prefix = u32::from_be_bytes(hash.finalize()[..4].try_into().unwrap());
+    *STABLE_PORTS.start() + (prefix % STABLE_PORTS.clone().count() as u32) as u16
+}
 
 /// An unconfirmed rollback requires retiring the sidecar that owns the sockets.
 #[derive(Debug)]
@@ -61,6 +75,8 @@ pub fn resolve<'a>(
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forward {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<Uuid>,
     pub peer_id: String,
     pub virtual_ip: Ipv4Addr,
     pub service: String,
@@ -69,6 +85,26 @@ pub struct Forward {
     pub protocols: BTreeSet<Protocol>,
 }
 impl Forward {
+    pub(crate) fn target(
+        device: Option<Uuid>,
+        peer: &Peer,
+        ip: Ipv4Addr,
+        service: &str,
+        def: &Service,
+    ) -> Self {
+        let identity = device
+            .as_ref()
+            .map_or(peer.id.as_bytes(), |id| id.as_bytes());
+        Self {
+            device,
+            peer_id: peer.id.clone(),
+            virtual_ip: ip,
+            service: service.into(),
+            bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, initial_port(identity, service)),
+            port: def.port,
+            protocols: def.protocols.clone(),
+        }
+    }
     fn rules(&self) -> Vec<Rule> {
         self.protocols
             .iter()
@@ -83,6 +119,8 @@ impl Forward {
 #[derive(Default)]
 pub struct ForwardPool {
     entries: Vec<Forward>,
+    // None is the CLI owner. Multiple desktop/embedded leases can share one socket.
+    owners: BTreeMap<SocketAddrV4, BTreeSet<Option<Uuid>>>,
 }
 impl ForwardPool {
     pub fn entries(&self) -> &[Forward] {
@@ -97,46 +135,135 @@ impl ForwardPool {
         svc: &Service,
         reserved: &BTreeSet<u16>,
     ) -> Result<Forward> {
+        self.connect_entry(cli, Forward::target(None, peer, ip, name, svc), reserved)
+    }
+    pub(crate) fn acquire(
+        &mut self,
+        cli: &impl ForwardControl,
+        home: &Path,
+        profile: &mut Profile,
+        mut entry: Forward,
+        owner: Option<Uuid>,
+        mut reserved: BTreeSet<u16>,
+    ) -> Result<(Forward, bool)> {
+        let device = entry.device.context("missing stable peer identity")?;
+        let saved = profile
+            .forward_ports
+            .get(&device)
+            .and_then(|m| m.get(&entry.service))
+            .copied();
+        reserved.extend(
+            profile
+                .forward_ports
+                .values()
+                .flat_map(|m| m.values())
+                .copied()
+                .filter(|p| Some(*p) != saved),
+        );
+        reserved.extend(profile.services.values().map(|s| s.port));
+        reserved.extend([crate::config::METADATA_PORT, entry.port]);
+        if let Some(port) = saved {
+            entry.bind.set_port(port);
+        }
+        let installed = self.connect_entry(cli, entry, &reserved)?;
+        if saved != Some(installed.bind.port()) {
+            let mut next = profile.clone();
+            next.forward_ports
+                .entry(device)
+                .or_default()
+                .insert(installed.service.clone(), installed.bind.port());
+            if let Err(err) = next.save(home) {
+                self.disconnect(cli, &installed.peer_id, &installed.service)?;
+                return Err(err);
+            }
+            *profile = next;
+        }
+        let claimed = self.owners.entry(installed.bind).or_default().insert(owner);
+        Ok((installed, claimed))
+    }
+    pub(crate) fn owned(&self, owner: Option<Uuid>) -> Vec<&Forward> {
+        self.entries
+            .iter()
+            .filter(|f| {
+                self.owners
+                    .get(&f.bind)
+                    .is_some_and(|set| set.contains(&owner))
+            })
+            .collect()
+    }
+    pub(crate) fn release_owner(
+        &mut self,
+        cli: &impl ForwardControl,
+        owner: Option<Uuid>,
+        matches: impl Fn(&Forward) -> bool,
+    ) -> Result<()> {
+        for i in (0..self.entries.len()).rev() {
+            let f = &self.entries[i];
+            if !matches(f) {
+                continue;
+            }
+            if let Some(set) = self.owners.get_mut(&f.bind) {
+                if set.contains(&owner) && set.len() == 1 {
+                    self.release(cli, i)?;
+                } else {
+                    set.remove(&owner);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn reap_sessions(&mut self, cli: &impl ForwardControl, home: &Path) -> Result<()> {
+        let sessions: BTreeSet<_> = self.owners.values().flatten().flatten().copied().collect();
+        for session in sessions {
+            if !crate::desktop_session::active(home, session)? {
+                self.release_owner(cli, Some(session), |_| true)?;
+            }
+        }
+        Ok(())
+    }
+    fn connect_entry(
+        &mut self,
+        cli: &impl ForwardControl,
+        mut entry: Forward,
+        reserved: &BTreeSet<u16>,
+    ) -> Result<Forward> {
+        ensure!(
+            entry.port != 0 && !entry.protocols.is_empty(),
+            "invalid service"
+        );
+        let mut actual = cli.forwards()?;
         if let Some(idx) = self
             .entries
             .iter()
-            .position(|e| e.peer_id == peer.id && e.service == name)
+            .position(|e| e.peer_id == entry.peer_id && e.service == entry.service)
         {
             let e = &self.entries[idx];
-            let actual = cli.forwards()?;
-            if e.virtual_ip == ip
-                && e.port == svc.port
-                && e.protocols == svc.protocols
+            if e.device == entry.device
+                && e.virtual_ip == entry.virtual_ip
+                && e.port == entry.port
+                && e.protocols == entry.protocols
                 && e.rules().iter().all(|r| actual.contains(r))
             {
                 return Ok(e.clone());
             }
             self.release(cli, idx)?;
+            actual = cli.forwards()?;
         }
         ensure!(self.entries.len() < 256, "forward pool is full");
+        let first = entry.bind.port();
         let mut last_error = anyhow!("no free local port");
-        for _ in 0..4 {
-            let port = match free_port(&svc.protocols) {
-                Ok(port) => port,
-                Err(e) => {
-                    last_error = e;
-                    continue;
-                }
-            };
-            let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-            if reserved.contains(&bind.port()) || self.entries.iter().any(|e| e.bind == bind) {
+        let mut failed_registrations = 0;
+        for port in (first..=*STABLE_PORTS.end()).chain(*STABLE_PORTS.start()..first) {
+            entry.bind.set_port(port);
+            if reserved.contains(&port)
+                || actual.iter().any(|r| r.bind == entry.bind)
+                || self.entries.iter().any(|e| e.bind == entry.bind)
+                || !available(entry.bind, &entry.protocols)
+            {
                 continue;
             }
-            let entry = Forward {
-                peer_id: peer.id.clone(),
-                virtual_ip: ip,
-                service: name.to_owned(),
-                bind,
-                port: svc.port,
-                protocols: svc.protocols.clone(),
-            };
             let rules = entry.rules();
-            // The OS-selected socket must be released before EasyTier can bind it.
+            // Only publish the port after EasyTier registers every requested protocol.
             let result = (|| {
                 for r in &rules {
                     cli.add_forward(r)?;
@@ -156,6 +283,10 @@ impl ForwardPool {
                 Err(e) => {
                     remove_rules(cli, &rules)?;
                     last_error = e;
+                    failed_registrations += 1;
+                    if failed_registrations >= 4 {
+                        break;
+                    }
                 }
             }
         }
@@ -163,6 +294,7 @@ impl ForwardPool {
     }
     fn release(&mut self, cli: &impl ForwardControl, idx: usize) -> Result<()> {
         remove_rules(cli, &self.entries[idx].rules())?;
+        self.owners.remove(&self.entries[idx].bind);
         self.entries.swap_remove(idx);
         Ok(())
     }
@@ -189,6 +321,16 @@ impl ForwardPool {
         }
         Ok(())
     }
+    pub(crate) fn reconcile_identities(
+        &mut self,
+        cli: &impl ForwardControl,
+        identities: &BTreeMap<Uuid, String>,
+    ) -> Result<()> {
+        self.release_matching(cli, |f| {
+            f.device
+                .is_some_and(|id| identities.get(&id) != Some(&f.peer_id))
+        })
+    }
     pub fn reconcile(
         &mut self,
         cli: &impl ForwardControl,
@@ -205,7 +347,7 @@ impl ForwardPool {
         Ok(())
     }
 }
-fn remove_rules(cli: &impl ForwardControl, rules: &[Rule]) -> Result<()> {
+pub(crate) fn remove_rules(cli: &impl ForwardControl, rules: &[Rule]) -> Result<()> {
     let actual = cli.forwards().map_err(|_| UncertainRules)?;
     for rule in rules.iter().filter(|r| actual.contains(r)) {
         cli.remove_forward(rule).map_err(|_| UncertainRules)?;
@@ -220,20 +362,16 @@ fn remove_rules(cli: &impl ForwardControl, rules: &[Rule]) -> Result<()> {
     }
     Ok(())
 }
-fn free_port(protocols: &BTreeSet<Protocol>) -> Result<u16> {
-    let local = Ipv4Addr::LOCALHOST;
-    if protocols.contains(&Protocol::Tcp) {
-        let tcp = TcpListener::bind((local, 0))?;
-        let port = tcp.local_addr()?.port();
-        if protocols.contains(&Protocol::Udp) {
-            UdpSocket::bind((local, port))?;
-        }
-        Ok(port)
-    } else if protocols.contains(&Protocol::Udp) {
-        Ok(UdpSocket::bind((local, 0))?.local_addr()?.port())
+fn available(bind: SocketAddrV4, protocols: &BTreeSet<Protocol>) -> bool {
+    let _tcp = if protocols.contains(&Protocol::Tcp) {
+        let Ok(socket) = TcpListener::bind(bind) else {
+            return false;
+        };
+        Some(socket)
     } else {
-        bail!("service has no protocol")
-    }
+        None
+    };
+    !protocols.contains(&Protocol::Udp) || UdpSocket::bind(bind).is_ok()
 }
 
 #[cfg(test)]
@@ -308,6 +446,61 @@ mod tests {
         assert!(f.rules.borrow().is_empty());
         assert!(pool.entries().is_empty());
     }
+    #[test]
+    fn persisted_collision_survives_new_peer_id_and_leases_share_one_bind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = directlink_platform::private_dir(&dir.path().join("profile"))?;
+        let mut profile = Profile::fixture();
+        let mut peer = peer();
+        let svc = service();
+        let (id, occupied, next) = (0..256)
+            .find_map(|_| {
+                let id = Uuid::new_v4();
+                let port = initial_port(id.as_bytes(), "rustdesk");
+                let next = if port == *STABLE_PORTS.end() {
+                    *STABLE_PORTS.start()
+                } else {
+                    port + 1
+                };
+                let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                available(SocketAddrV4::new(Ipv4Addr::LOCALHOST, next), &svc.protocols)
+                    .then_some((id, socket, next))
+            })
+            .context("two test ports unavailable")?;
+        let target = |peer: &Peer| {
+            Forward::target(Some(id), peer, peer.ipv4.parse().unwrap(), "rustdesk", &svc)
+        };
+        let cli = Fake::default();
+        cli.rules.borrow_mut().push(SMOLTCP_ANCHOR);
+        let mut pool = ForwardPool::default();
+        let session = Some(Uuid::new_v4());
+        let (f, _) = pool.acquire(&cli, &home, &mut profile, target(&peer), None, [].into())?;
+        assert_eq!(f.bind.port(), next);
+        assert_eq!(
+            pool.acquire(&cli, &home, &mut profile, target(&peer), session, [].into())?,
+            (f.clone(), true)
+        );
+        assert_eq!(
+            pool.acquire(&cli, &home, &mut profile, target(&peer), session, [].into())?,
+            (f.clone(), false)
+        );
+        pool.release_owner(&cli, None, |_| true)?;
+        assert_eq!(pool.owned(session), [&f]);
+        assert_eq!(cli.forwards()?.len(), 3);
+        pool.release_owner(&cli, session, |_| true)?;
+        assert_eq!(cli.forwards()?, [SMOLTCP_ANCHOR]);
+        drop(occupied);
+        let mut loaded = Profile::load(&home)?;
+        peer.id = "3".into();
+        let mut restarted = ForwardPool::default();
+        let (after, _) =
+            restarted.acquire(&cli, &home, &mut loaded, target(&peer), None, [].into())?;
+        assert_eq!(after.bind, f.bind);
+        restarted.reconcile_identities(&cli, &[(Uuid::new_v4(), peer.id)].into())?;
+        assert_eq!(cli.forwards()?, [SMOLTCP_ANCHOR]);
+        Ok(())
+    }
+
     #[test]
     fn partial_registration_rolls_back() {
         let f = Fake {

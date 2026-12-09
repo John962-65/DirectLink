@@ -17,6 +17,7 @@ pub(super) fn command(
     addr: SocketAddrV4,
     id: Uuid,
     _: &Path,
+    username: Option<&str>,
 ) -> Result<Command> {
     let mut cmd = Command::new(path);
     match kind {
@@ -37,7 +38,9 @@ pub(super) fn command(
                 "-e"
             };
             cmd = Command::new(term);
-            cmd.arg(flag).arg(path).args(ssh_args(id, addr.port()));
+            cmd.arg(flag)
+                .arg(path)
+                .args(ssh_args(id, addr.port(), username));
         }
         Client::Rustdesk => {
             cmd.args(["--connect", &addr.to_string()]);
@@ -84,6 +87,7 @@ mod tests {
                 "127.0.0.1:49152".parse().unwrap(),
                 Uuid::nil(),
                 Path::new("."),
+                None,
             )
             .unwrap();
             assert_eq!(c.get_args().collect::<Vec<_>>(), args);

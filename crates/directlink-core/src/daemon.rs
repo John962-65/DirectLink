@@ -1,10 +1,10 @@
 //! One foreground owner per profile. All live mutations run on its event loop.
 use crate::{
-    config::{try_owner, Acceleration, Profile, Protocol, Service, Transport},
+    config::{try_owner, Acceleration, Profile, Protocol, Service, SignalingMode, Transport},
     desktop_session, devices,
     easytier_cli::{EasyTierClient, ForwardControl, Peer},
-    forwarder::{resolve, ForwardPool, UncertainRules, SMOLTCP_ANCHOR},
-    secret::{NativeStore, Secret, SecretStore},
+    forwarder::{resolve, Forward, ForwardPool, UncertainRules, SMOLTCP_ANCHOR},
+    secret::{begin_leave, finish_leave, NativeStore, Secret, SecretStore},
     sidecar::{apply_ports, control_listener, Binaries, Sidecar},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -12,7 +12,7 @@ use directlink_platform::{atomic_write, read_private};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
@@ -33,6 +33,21 @@ pub enum Request {
     },
     Status,
     DiagnosticPeers,
+    EmbeddedInfo,
+    LeaveNetwork,
+    SshUsername {
+        device: Uuid,
+        username: Option<String>,
+    },
+    AuthMetadataEnabled(bool),
+    AuthMetadata {
+        device: Uuid,
+    },
+    ReleaseDevice {
+        session: Uuid,
+        device: Uuid,
+        service: String,
+    },
     Expose {
         service: String,
         enabled: bool,
@@ -60,6 +75,8 @@ pub enum Request {
     Restart,
     Acceleration(Acceleration),
     Configure {
+        #[serde(default)]
+        signaling: Option<SignalingMode>,
         relays: Vec<String>,
         transport: Transport,
     },
@@ -102,6 +119,8 @@ struct Endpoint {
 }
 #[derive(Serialize, Deserialize)]
 struct Message {
+    #[serde(default)]
+    profile_id: Option<Uuid>,
     token: Uuid,
     request: Request,
 }
@@ -185,10 +204,59 @@ fn custom_service(
     *profile = next;
     Ok(())
 }
+fn ssh_username(
+    home: &Path,
+    p: &mut Profile,
+    device: Uuid,
+    username: Option<String>,
+) -> Result<()> {
+    ensure!(
+        !device.is_nil() && device != p.node_id,
+        "select a remote device"
+    );
+    let mut next = p.clone();
+    match username {
+        Some(name) => {
+            next.ssh_usernames.insert(device, name);
+        }
+        None => {
+            next.ssh_usernames.remove(&device);
+        }
+    }
+    next.save(home)?;
+    *p = next;
+    Ok(())
+}
 pub fn request(home: &Path, request: Request) -> Result<Value> {
+    request_for(home, None, request)
+}
+/// Reject stale embedded clients when another application switches this profile directory.
+pub fn request_for(home: &Path, profile_id: Option<Uuid>, request: Request) -> Result<Value> {
     if let Some(_owner) = try_owner(home)? {
+        if let Some(id) = profile_id {
+            if home.join("config.toml").try_exists()? {
+                ensure!(
+                    Profile::load(home)?.node_id == id,
+                    "network profile changed"
+                );
+            }
+        }
+        if matches!(request, Request::LeaveNetwork) {
+            begin_leave(home)?;
+            finish_leave(home, &NativeStore(home))?;
+            return Ok(Value::Null);
+        }
         let mut p = Profile::load(home)?;
         return match request {
+            Request::SshUsername { device, username } => {
+                ssh_username(home, &mut p, device, username)?;
+                Ok(Value::Null)
+            }
+            Request::AuthMetadataEnabled(enabled) => {
+                p.auth_metadata = enabled;
+                p.save(home)?;
+                Ok(Value::Null)
+            }
             Request::CustomService {
                 port,
                 protocol,
@@ -204,8 +272,12 @@ pub fn request(home: &Path, request: Request) -> Result<Value> {
                 save_exposure(home, &mut p, &service, enabled)?;
                 Ok(json!({"state":"down","service":service,"enabled":enabled}))
             }
-            Request::Configure { relays, transport } => {
-                configure(home, &mut p, relays, transport)?;
+            Request::Configure {
+                relays,
+                transport,
+                signaling,
+            } => {
+                configure(home, &mut p, relays, transport, signaling)?;
                 Ok(json!({"state":"down"}))
             }
             Request::Acceleration(options) => {
@@ -227,6 +299,7 @@ pub fn request(home: &Path, request: Request) -> Result<Value> {
     send(
         &mut s,
         &Message {
+            profile_id,
             token: e.token,
             request,
         },
@@ -244,7 +317,6 @@ struct Supervisor<'a> {
     maintenance: Option<crate::maintenance::Maintenance>,
     sidecar: Option<Sidecar>,
     pool: ForwardPool,
-    sessions: BTreeMap<Uuid, ForwardPool>,
     next: Instant,
     backoff: Duration,
 }
@@ -253,8 +325,20 @@ fn configure(
     profile: &mut Profile,
     relays: Vec<String>,
     transport: Transport,
+    signaling: Option<SignalingMode>,
 ) -> Result<()> {
     let mut next = profile.clone();
+    next.network.signaling = signaling.or_else(|| {
+        next.network.signaling.map(|old| {
+            if relays.is_empty() {
+                SignalingMode::Lan
+            } else if old == SignalingMode::Lan {
+                SignalingMode::SelfHosted
+            } else {
+                old
+            }
+        })
+    });
     next.network.relay_urls = relays;
     next.transport = transport;
     if next.network.relay_urls.is_empty() && next.invite_network(vec![]).is_err() {
@@ -283,6 +367,7 @@ mod desktop_tests {
         let home = directlink_platform::private_dir(&dir.path().join("test")).unwrap();
         let mut p = Profile::new(
             Network {
+                signaling: None,
                 network_name: "test".into(),
                 relay_urls: vec![],
                 subnet_cidr: DEFAULT_SUBNET.parse().unwrap(),
@@ -335,7 +420,6 @@ impl Supervisor<'_> {
         self.maintenance.take();
         self.sidecar.take();
         self.pool = ForwardPool::default();
-        self.sessions.clear();
         self.next = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(Duration::from_secs(30));
     }
@@ -396,14 +480,11 @@ impl Supervisor<'_> {
             bail!("virtual address collision resolved; restarting with the new address");
         }
         self.pool.reconcile(&s.cli, &peers, &self.profile)?;
-        for (&id, pool) in &mut self.sessions {
-            if desktop_session::active(self.home, id)? {
-                pool.reconcile(&s.cli, &peers, &self.profile)?;
-            } else {
-                pool.clear(&s.cli)?;
-            }
+        if !self.pool.entries().is_empty() {
+            let identities = devices::identities(&s.cli.device_routes()?);
+            self.pool.reconcile_identities(&s.cli, &identities)?;
+            self.pool.reap_sessions(&s.cli, self.home)?;
         }
-        self.sessions.retain(|_, pool| !pool.entries().is_empty());
         if s.started.elapsed() >= Duration::from_secs(30) {
             self.backoff = Duration::from_millis(250);
         }
@@ -411,6 +492,25 @@ impl Supervisor<'_> {
         Ok(())
     }
     fn handle(&mut self, r: Request) -> Result<Value> {
+        if matches!(r, Request::EmbeddedInfo) {
+            self.bins.verify_embedded()?;
+            return Ok(json!({"device": self.profile.node_id}));
+        }
+        if let Request::SshUsername { device, username } = r {
+            ssh_username(self.home, &mut self.profile, device, username)?;
+            return Ok(Value::Null);
+        }
+        if let Request::AuthMetadataEnabled(enabled) = r {
+            if self.profile.auth_metadata != enabled {
+                let mut next = self.profile.clone();
+                next.auth_metadata = enabled;
+                next.save(self.home)?;
+                self.profile = next;
+                self.restart();
+                self.next = Instant::now();
+            }
+            return Ok(Value::Null);
+        }
         if let Request::CustomService {
             port,
             protocol,
@@ -418,11 +518,7 @@ impl Supervisor<'_> {
         } = r
         {
             if present {
-                let mut used = self
-                    .pool
-                    .entries()
-                    .iter()
-                    .chain(self.sessions.values().flat_map(|p| p.entries()));
+                let mut used = self.pool.entries().iter();
                 ensure!(
                     port != self.control_port
                         && self.sidecar.as_ref().is_none_or(|s| s.rpc_port != port)
@@ -445,8 +541,13 @@ impl Supervisor<'_> {
             return Ok(Value::Null);
         }
         if matches!(r, Request::Restart | Request::Configure { .. }) {
-            if let Request::Configure { relays, transport } = r {
-                configure(self.home, &mut self.profile, relays, transport)?;
+            if let Request::Configure {
+                relays,
+                transport,
+                signaling,
+            } = r
+            {
+                configure(self.home, &mut self.profile, relays, transport, signaling)?;
             }
             self.restart();
             self.next = Instant::now();
@@ -487,17 +588,12 @@ impl Supervisor<'_> {
         let acceleration = self.maintenance.as_ref().map(|m| m.report());
         match r {
             Request::Status => Ok(
-                json!({"state":"up","acceleration":acceleration,"node":s.cli.node()?,"peers":peers,"forwards":self.pool.entries().iter()
-                    .chain(self.sessions.values().flat_map(|p| p.entries())).collect::<Vec<_>>(),
+                json!({"state":"up","acceleration":acceleration,"node":s.cli.node()?,"peers":peers,"forwards":self.pool.entries(),
                 "whitelist":s.cli.whitelist()?}),
             ),
             Request::DesktopStatus { session } => {
                 let devices = devices::online(&peers, &s.cli.device_routes()?, &self.profile);
-                let forwards = self
-                    .sessions
-                    .get(&session)
-                    .map(ForwardPool::entries)
-                    .unwrap_or_default();
+                let forwards = self.pool.owned(Some(session));
                 Ok(
                     json!({"state":"up","acceleration":acceleration,"devices":devices,"forwards":forwards,"whitelist":s.cli.whitelist()?}),
                 )
@@ -511,75 +607,85 @@ impl Supervisor<'_> {
                     desktop_session::active(self.home, session)?,
                     "desktop session expired"
                 );
-                let selector = s
-                    .cli
-                    .device_routes()?
-                    .iter()
-                    .filter_map(|r| r.identity())
-                    .find(|(id, _)| *id == device)
-                    .context("device is offline")?
-                    .1;
+                let selector = devices::identities(&s.cli.device_routes()?)
+                    .remove(&device)
+                    .context("device is offline or ambiguous")?;
                 let (peer, ip) = resolve(&peers, &selector, &self.profile)?;
                 let (name, service) = target.service(&self.profile)?;
-                let reserved = self
-                    .profile
-                    .services
-                    .values()
-                    .map(|s| s.port)
-                    .chain([s.rpc_port, self.control_port, service.port])
-                    .chain(self.pool.entries().iter().map(|f| f.bind.port()))
-                    .chain(
-                        self.sessions
-                            .values()
-                            .flat_map(|p| p.entries().iter().map(|f| f.bind.port())),
-                    )
-                    .collect();
-                let pool = self.sessions.entry(session).or_default();
-                let previous = pool
-                    .entries()
-                    .iter()
-                    .find(|f| f.peer_id == peer.id && f.service == name)
-                    .map(|f| f.bind);
-                let f = pool.connect(&s.cli, peer, ip, &name, &service, &reserved)?;
-                Ok(json!({"bind":f.bind,"created":previous != Some(f.bind)}))
+                let entry = Forward::target(Some(device), peer, ip, &name, &service);
+                let (f, created) = self.pool.acquire(
+                    &s.cli,
+                    self.home,
+                    &mut self.profile,
+                    entry,
+                    Some(session),
+                    [s.rpc_port, self.control_port].into(),
+                )?;
+                Ok(json!({"bind":f.bind,"created":created}))
             }
             Request::DesktopRelease { session, bind } => {
-                if let Some(pool) = self.sessions.get_mut(&session) {
-                    if let Some(bind) = bind {
-                        if let Some(f) = pool.entries().iter().find(|f| f.bind == bind).cloned() {
-                            pool.disconnect(&s.cli, &f.peer_id, &f.service)?;
-                        }
-                    } else {
-                        pool.clear(&s.cli)?;
-                    }
-                }
+                self.pool
+                    .release_owner(&s.cli, Some(session), |f| bind.is_none_or(|b| f.bind == b))?;
                 Ok(Value::Null)
+            }
+            Request::ReleaseDevice {
+                session,
+                device,
+                service,
+            } => {
+                self.pool.release_owner(&s.cli, Some(session), |f| {
+                    f.device == Some(device) && f.service == service
+                })?;
+                Ok(Value::Null)
+            }
+            Request::AuthMetadata { device } => {
+                ensure!(
+                    self.profile.auth_metadata,
+                    "authentication metadata disabled"
+                );
+                let selector = devices::identities(&s.cli.device_routes()?)
+                    .remove(&device)
+                    .context("device is offline or ambiguous")?;
+                let (_, ip) = resolve(&peers, &selector, &self.profile)?;
+                let metadata =
+                    crate::discovery::query_auth(&s.cli, &self.profile, &self.secret, device, ip)?;
+                Ok(serde_json::to_value(metadata)?)
             }
             Request::Connect { peer, service } => {
                 let (peer, ip) = resolve(&peers, &peer, &self.profile)?;
+                let device = devices::identities(&s.cli.device_routes()?)
+                    .into_iter()
+                    .find(|(_, sel)| sel == &peer.id)
+                    .context("peer has no stable device identity")?
+                    .0;
                 let svc = self
                     .profile
                     .services
                     .get(&service)
                     .context("unknown service")?;
-                let reserved = self
-                    .profile
-                    .services
-                    .values()
-                    .map(|s| s.port)
-                    .chain([s.rpc_port, self.control_port])
-                    .collect();
-                Ok(serde_json::to_value(
-                    self.pool
-                        .connect(&s.cli, peer, ip, &service, svc, &reserved)?,
-                )?)
+                let entry = Forward::target(Some(device), peer, ip, &service, svc);
+                let (f, _) = self.pool.acquire(
+                    &s.cli,
+                    self.home,
+                    &mut self.profile,
+                    entry,
+                    None,
+                    [s.rpc_port, self.control_port].into(),
+                )?;
+                Ok(serde_json::to_value(f)?)
             }
             Request::Disconnect { peer, service } => {
                 let (peer, _) = resolve(&peers, &peer, &self.profile)?;
-                self.pool.disconnect(&s.cli, &peer.id, &service)?;
+                self.pool.release_owner(&s.cli, None, |f| {
+                    f.peer_id == peer.id && f.service == service
+                })?;
                 Ok(json!({"disconnected":true}))
             }
-            Request::Expose { .. }
+            Request::EmbeddedInfo
+            | Request::LeaveNetwork
+            | Request::SshUsername { .. }
+            | Request::AuthMetadataEnabled(_)
+            | Request::Expose { .. }
             | Request::CustomService { .. }
             | Request::Acceleration(_)
             | Request::Restart
@@ -597,19 +703,37 @@ pub fn start_if_idle(
     directory: Option<&Path>,
     stop: Arc<AtomicBool>,
 ) -> Result<Option<thread::JoinHandle<Result<()>>>> {
+    start_if_idle_with(home, stop, || Binaries::locate(directory))
+}
+pub fn start_if_idle_with(
+    home: PathBuf,
+    stop: Arc<AtomicBool>,
+    binaries: impl FnOnce() -> Result<Binaries>,
+) -> Result<Option<thread::JoinHandle<Result<()>>>> {
     let Some(owner) = try_owner(&home)? else {
         return Ok(None);
     };
-    let bins = Binaries::locate(directory)?;
+    let bins = binaries()?;
+    crate::secret::remove_if_present(&home.join("control.json"))?;
     Ok(Some(
         thread::Builder::new()
             .name("directlink-supervisor".into())
             .spawn(move || run(&home, bins, &stop, owner))?,
     ))
 }
-fn run(home: &Path, bins: Binaries, stop: &AtomicBool, _owner: fs::File) -> Result<()> {
+fn run(home: &Path, bins: Binaries, stop: &AtomicBool, owner: fs::File) -> Result<()> {
+    run_with_store(home, bins, stop, owner, &NativeStore(home))
+}
+pub(crate) fn run_with_store(
+    home: &Path,
+    bins: Binaries,
+    stop: &AtomicBool,
+    owner: fs::File,
+    store: &dyn SecretStore,
+) -> Result<()> {
+    finish_leave(home, store)?;
     let profile = Profile::load(home)?;
-    let secret = NativeStore(home).get(&profile)?;
+    let secret = store.get(&profile)?;
     let listener = control_listener(&profile)?;
     listener.set_nonblocking(true)?;
     let endpoint = Endpoint {
@@ -627,14 +751,13 @@ fn run(home: &Path, bins: Binaries, stop: &AtomicBool, _owner: fs::File) -> Resu
         maintenance: None,
         sidecar: None,
         pool: ForwardPool::default(),
-        sessions: BTreeMap::new(),
         next: Instant::now(),
         backoff: Duration::from_millis(250),
     };
-    let result = (|| {
+    let result: Result<Option<TcpStream>> = (|| {
         while !stop.load(Ordering::Relaxed) {
-            if let Err(e) = state.tick(stop) {
-                eprintln!("DirectLink: {e:#}");
+            if state.tick(stop).is_err() {
+                eprintln!("DirectLink supervisor will retry the sidecar");
                 state.restart();
             }
             match listener.accept() {
@@ -646,6 +769,21 @@ fn run(home: &Path, bins: Binaries, stop: &AtomicBool, _owner: fs::File) -> Resu
                     };
                     if msg.token != endpoint.token {
                         continue;
+                    }
+                    if msg.profile_id.is_some_and(|id| id != state.profile.node_id) {
+                        let _ = send(
+                            &mut sock,
+                            &Reply::Err("network profile changed".into()),
+                            MAX_REPLY,
+                        );
+                        continue;
+                    }
+                    if matches!(msg.request, Request::LeaveNetwork) {
+                        if let Err(err) = begin_leave(home) {
+                            let _ = send(&mut sock, &Reply::Err(err.to_string()), MAX_REPLY);
+                            continue;
+                        }
+                        return Ok(Some(sock));
                     }
                     let reply = state.handle(msg.request);
                     if reply.as_ref().is_err_and(|e| e.is::<UncertainRules>()) {
@@ -660,9 +798,22 @@ fn run(home: &Path, bins: Binaries, stop: &AtomicBool, _owner: fs::File) -> Resu
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        Ok(None)
     })();
+    state.maintenance.take();
+    let shutdown = state.sidecar.as_mut().map_or(Ok(()), Sidecar::shutdown);
     drop(state);
+    drop(listener);
+    if let Some(mut caller) = result? {
+        let reply = shutdown.and_then(|_| finish_leave(home, store));
+        drop(owner);
+        send(
+            &mut caller,
+            &reply.map(|_| Value::Null).map_err(|e| e.to_string()),
+            MAX_REPLY,
+        )?;
+        return Ok(());
+    }
     fs::remove_file(path)?;
-    result
+    shutdown
 }

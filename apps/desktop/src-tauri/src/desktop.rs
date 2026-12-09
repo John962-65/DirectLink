@@ -7,7 +7,7 @@ use directlink_core::{
 };
 use directlink_platform::{
     atomic_write,
-    launcher::{self, Client, ClientLauncher},
+    launcher::{self, Client},
     private_dir, read_private,
 };
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,7 @@ impl Desktop {
         relays: Vec<String>,
     ) -> Result<()> {
         let n = Network {
+            signaling: None,
             network_name: name,
             relay_urls: relays,
             subnet_cidr: DEFAULT_SUBNET.parse()?,
@@ -206,6 +207,11 @@ impl Desktop {
     pub fn launch(&mut self, device: Uuid, client: Client) -> Result<String> {
         let program = launcher::detect(client, self.prefs.paths.get(&client).map(PathBuf::as_path))
             .context("客户端未安装或路径无效，请在设置中指定可执行文件或下载客户端")?;
+        let ssh_user = if client == Client::Ssh {
+            Profile::load(&self.home)?.ssh_usernames.remove(&device)
+        } else {
+            None
+        };
         let (bind, created) = self.connect(
             device,
             Target::Client {
@@ -213,7 +219,9 @@ impl Desktop {
             },
         )?;
         let temp = self.temporary.as_ref().context("桌面端正在退出")?;
-        if let Err(e) = program.launch(bind, device, temp.path()) {
+        if let Err(e) =
+            program.launch_with_ssh_username(bind, device, temp.path(), ssh_user.as_deref())
+        {
             if created {
                 self.release(Some(bind))?;
             }
@@ -245,7 +253,11 @@ impl Desktop {
         Ok(())
     }
     pub fn configure(&self, relays: Vec<String>, transport: Transport) -> Result<()> {
-        self.request(Request::Configure { relays, transport })?;
+        self.request(Request::Configure {
+            relays,
+            transport,
+            signaling: None,
+        })?;
         Ok(())
     }
     pub fn shutdown(&mut self) {

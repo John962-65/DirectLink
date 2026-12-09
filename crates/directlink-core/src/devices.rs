@@ -1,7 +1,7 @@
 //! Desktop metadata from the same authenticated EasyTier route table used for forwarding.
 use crate::{config::Profile, easytier_cli::Peer, forwarder::resolve};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::{collections::BTreeMap, net::Ipv4Addr};
 use uuid::Uuid;
 
 pub(crate) fn advertised_hostname(name: &str) -> String {
@@ -133,12 +133,27 @@ impl DeviceRoute {
             })
     }
 }
+/// Ignore a duplicated instance UUID until the overlay reports a single route for it.
+pub(crate) fn identities(routes: &[DeviceRoute]) -> BTreeMap<Uuid, String> {
+    let mut ids = BTreeMap::new();
+    for (id, peer) in routes.iter().filter_map(DeviceRoute::identity) {
+        if !id.is_nil() {
+            ids.entry(id).and_modify(String::clear).or_insert(peer);
+        }
+    }
+    ids.retain(|_, selector| !selector.is_empty());
+    ids
+}
 pub fn online(peers: &[Peer], routes: &[DeviceRoute], profile: &Profile) -> Vec<Device> {
     let networks = directlink_platform::interface_networks();
+    let ids = identities(routes);
     routes
         .iter()
         .filter_map(|route| {
             let (id, selector) = route.identity()?;
+            if ids.get(&id) != Some(&selector) {
+                return None;
+            }
             let (p, ip) = resolve(peers, &selector, profile).ok()?;
             let link = if p.cost.eq_ignore_ascii_case("p2p") {
                 if route.local_carrier(&networks) {
